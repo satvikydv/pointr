@@ -4,6 +4,9 @@ pydantic
 pydantic-settings
 google-genai
 celery
+# kombu 5.7 (pulled in by celery) imports packaging without declaring it;
+# without this a fresh image's worker dies on startup.
+packaging
 redis
 structlog
 mcp
