@@ -1,7 +1,11 @@
 import time
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from app.config import settings
+
+# Models that rejected the minimal-thinking setting (see _fast_config).
+_NO_FAST_THINKING: set[str] = set()
 
 class GeminiService:
     provider = "gemini"
@@ -99,10 +103,23 @@ class GeminiService:
             traceback.print_exc()
             return f"Error communicating with Gemini: {str(e)}"
 
-    async def analyze_stream(self, image_bytes: bytes, prompt: str):
+    def _fast_config(self):
+        """As little thinking as the model allows: a zero budget on 2.5
+        models, the "minimal" level on later ones. None once this model has
+        refused it, so it isn't asked twice."""
+        if self.model in _NO_FAST_THINKING:
+            return None
+        if self.model.startswith("gemini-2.5"):
+            thinking = types.ThinkingConfig(thinking_budget=0)
+        else:
+            thinking = types.ThinkingConfig(thinking_level="minimal")
+        return types.GenerateContentConfig(thinking_config=thinking)
+
+    async def analyze_stream(self, image_bytes: bytes, prompt: str, fast: bool = False):
         """Yields the answer as it's generated, instead of waiting for the
         full response. Used by the streaming route so the overlay can show
-        real answer text growing live instead of a static loading spinner."""
+        real answer text growing live instead of a static loading spinner.
+        `fast` asks for minimal thinking (see settings.explain_fast)."""
         if not self.client:
             yield "Gemini API key not configured."
             return
@@ -111,10 +128,22 @@ class GeminiService:
         try:
             image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/png")
             print(f"[gemini] calling generate_content_stream, image={len(image_bytes)} bytes, model={self.model}")
-            response_stream = await self.client.aio.models.generate_content_stream(
-                model=self.model,
-                contents=[prompt, image_part],
-            )
+            config = self._fast_config() if fast else None
+            try:
+                response_stream = await self.client.aio.models.generate_content_stream(
+                    model=self.model,
+                    contents=[prompt, image_part],
+                    config=config,
+                )
+            except genai_errors.ClientError:
+                if config is None:
+                    raise
+                # This model doesn't take that thinking setting: its default.
+                _NO_FAST_THINKING.add(self.model)
+                response_stream = await self.client.aio.models.generate_content_stream(
+                    model=self.model,
+                    contents=[prompt, image_part],
+                )
             print(f"[gemini] generate_content_stream returned after {time.monotonic() - start:.2f}s")
 
             first_chunk = True

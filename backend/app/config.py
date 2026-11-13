@@ -27,5 +27,10 @@ class Settings(BaseSettings):
     # independent of BYOK (which only removes the API-quota-cost risk, not
     # a plain request flood). Cheap polling endpoints aren't gated by this.
     rate_limit_per_minute: int = 30
+    # Explain walkthroughs ask the model for as little thinking / reasoning as
+    # it allows. Nearly all of their wait is the time before the first token
+    # (step 1 is complete ~0.3 s after it), and default thinking was measured
+    # at 8-33 s of that on Gemini Flash. Off = each model's own default.
+    explain_fast: bool = True
 
 settings = Settings()

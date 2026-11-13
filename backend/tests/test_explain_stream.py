@@ -97,13 +97,18 @@ class NormalizeTests(unittest.TestCase):
 
 
 class FakeLLM:
+    provider = "fake"
+    model = "fake-model"
+
     def __init__(self, pieces=None, boom_after=None):
         self.pieces = pieces or []
         self.boom_after = boom_after
         self.prompt = None
+        self.fast = None
 
-    async def analyze_stream(self, image_bytes, prompt):
+    async def analyze_stream(self, image_bytes, prompt, fast=False):
         self.prompt = prompt
+        self.fast = fast
         for i, piece in enumerate(self.pieces):
             if self.boom_after is not None and i >= self.boom_after:
                 raise RuntimeError("stream broke")

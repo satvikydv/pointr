@@ -1,6 +1,7 @@
 import base64
 import json
 import re
+import time
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from fastapi.responses import StreamingResponse
@@ -402,14 +403,19 @@ async def _stream_explain_events(request: AnalyzeRequest, gemini):
     parser = JsonObjectStream()
     narrations: list[str] = []
     failed = False
+    started = time.monotonic()
 
     try:
-        async for piece in gemini.analyze_stream(image_bytes, prompt):
+        async for piece in gemini.analyze_stream(image_bytes, prompt, fast=settings.explain_fast):
             for obj in parser.feed(piece):
                 for raw_step in expand_steps(obj):
                     step = _normalize_step(raw_step)
                     if step is None:
                         continue
+                    if not narrations:
+                        # Timing only, no content: what explain latency tuning is measured by.
+                        print(f"[explain] {gemini.provider}/{gemini.model} fast={settings.explain_fast} "
+                              f"first step after {time.monotonic() - started:.2f}s", flush=True)
                     narrations.append(step.narration)
                     yield json.dumps({"type": "step", "step": step.model_dump()}) + "\n"
     except Exception:
