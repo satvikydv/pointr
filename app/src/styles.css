@@ -857,9 +857,14 @@ body, html {
   top: 84px;
   transform: translateX(-50%);
   width: var(--wb-width);
+  /* How much of the screen shows through the board, and how blurred it is. */
+  --wb-alpha: 1;
+  --wb-blur: 0px;
   background:
     radial-gradient(120% 90% at 30% 0%, rgba(91, 140, 255, 0.07), transparent 60%),
-    #12151c;
+    rgba(18, 21, 28, var(--wb-alpha));
+  backdrop-filter: blur(var(--wb-blur));
+  -webkit-backdrop-filter: blur(var(--wb-blur));
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 18px;
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
