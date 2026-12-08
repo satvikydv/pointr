@@ -519,6 +519,21 @@
 
         <div class="divider"></div>
 
+        <!-- Shown only when the backend offers accounts (its /health says so). -->
+        <div id="account-section" class="hidden">
+          <div class="section-label">Pointr account</div>
+          <div id="account-signed-in" class="connected-row hidden">
+            <div class="connected-label"><span class="dot"></span><span id="account-email">Signed in</span></div>
+            <button id="btn-account-signout" class="btn-key-disconnect">Sign out</button>
+          </div>
+          <div id="account-signed-out" class="key-row">
+            <button id="btn-signin-google" class="btn-key-connect">Sign in with Google</button>
+            <button id="btn-signin-github" class="btn-key-connect">Sign in with GitHub</button>
+          </div>
+          <div class="toggle-hint" id="account-hint">Sign in to use Pointr without an API key, on a free daily allowance. Requests that use your own key below stay free and unlimited.</div>
+        </div>
+        <div id="account-divider" class="divider hidden"></div>
+
         <div id="model-section">
           <div class="section-label">AI model</div>
           <div class="segmented" id="provider-picker">

@@ -130,9 +130,9 @@ async fn post_and_stream(
     let res = if staged {
         crate::commands::stage::post_with_staged_screenshot(app, &url, payload).await?
     } else {
-        reqwest::Client::new()
-            .post(&url)
-            .header("X-Pointr-Client-Key", CLIENT_KEY)
+        let request = reqwest::Client::new().post(&url).header("X-Pointr-Client-Key", CLIENT_KEY);
+        crate::commands::account::with_bearer(app, request)
+            .await
             .json(&payload)
             .send()
             .await
@@ -140,8 +140,9 @@ async fn post_and_stream(
     };
 
     if !res.status().is_success() {
+        let status = res.status();
         let err_text = res.text().await.unwrap_or_default();
-        return Err(format!("Backend error: {}", err_text));
+        return Err(crate::commands::account::backend_error(status, &err_text));
     }
 
     let mut stream = res.bytes_stream();
@@ -339,8 +340,9 @@ pub async fn process_explain_stream(
         return explain_one_shot(&app, &request_id, payload).await;
     }
     if !res.status().is_success() {
+        let status = res.status();
         let err_text = res.text().await.unwrap_or_default();
-        return Err(format!("Backend error: {}", err_text));
+        return Err(crate::commands::account::backend_error(status, &err_text));
     }
 
     let mut stream = res.bytes_stream();
@@ -400,8 +402,9 @@ async fn explain_one_shot(
     let url = format!("{}/api/analyze-explain", API_BASE_URL);
     let res = crate::commands::stage::post_with_staged_screenshot(app, &url, payload).await?;
     if !res.status().is_success() {
+        let status = res.status();
         let err_text = res.text().await.unwrap_or_default();
-        return Err(format!("Backend error: {}", err_text));
+        return Err(crate::commands::account::backend_error(status, &err_text));
     }
     let storyboard = res
         .json::<StoryboardResponse>()

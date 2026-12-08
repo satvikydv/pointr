@@ -60,6 +60,34 @@ function showError(message, onDismissed) {
 /// of that is gone. Esc (global shortcut) or the 6 s timeout closes it; the
 /// close button is hidden since a click-through window can't receive the
 /// click anyway.
+/// Account and credit errors in words: the Rust side turns the backend's
+/// 402/401/403 into OUT_OF_CREDITS:<reset time>, SIGN_IN_REQUIRED and
+/// OWN_KEY_REQUIRED (commands/account.rs); requests sent from here carry
+/// the backend's JSON instead. Anything else passes through unchanged.
+function friendlyError(message) {
+    const text = String(message || '');
+    const credits = text.match(/OUT_OF_CREDITS:(\S*)/) || text.match(/"out_of_credits".*?"resets_at":\s*"([^"]+)"/);
+    if (credits) {
+        const at = credits[1] ? new Date(credits[1]) : null;
+        const when = at && !isNaN(at) ? ` at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ' tomorrow';
+        return `You've used today's free credits. They come back${when}. To keep going now, add your own API key in Settings.`;
+    }
+    if (/SIGN_IN_REQUIRED|"sign_in_required"|"invalid_token"/.test(text)) {
+        return 'Sign in to Pointr in Settings, or add your own API key there, to keep going.';
+    }
+    if (/OWN_KEY_REQUIRED|"own_key_required"/.test(text)) {
+        return 'Agent tasks need your own API key for now. Add one in Settings.';
+    }
+    return text;
+}
+
+/// Headers for requests sent straight from here, with the Pointr account's
+/// token when signed in (commands/account.rs account_bearer).
+async function authedHeaders() {
+    const bearer = await invoke('account_bearer').catch(() => null);
+    return bearer ? { ...API_HEADERS, Authorization: bearer } : API_HEADERS;
+}
+
 async function showOverlayError(message, onDismissed = () => dismissOverlay()) {
     const appWindow = Window.getCurrent();
     loadingIndicator.classList.add('hidden');
@@ -69,7 +97,7 @@ async function showOverlayError(message, onDismissed = () => dismissOverlay()) {
     await appWindow.setIgnoreCursorEvents(true);
     await appWindow.show();
     await enableEscapeDismiss();
-    showError(message, () => {
+    showError(friendlyError(message), () => {
         errorClose.classList.remove('hidden');
         onDismissed();
     });
@@ -1686,7 +1714,7 @@ async function runMultiStepLoop(taskDescription, plan, source = 'typed') {
         try {
             const res = await fetch(`${API_BASE_URL}/api/agent/step`, {
                 method: "POST",
-                headers: API_HEADERS,
+                headers: await authedHeaders(),
                 body: JSON.stringify({
                     task_description: taskDescription,
                     session_id: sessionId,
@@ -1699,6 +1727,11 @@ async function runMultiStepLoop(taskDescription, plan, source = 'typed') {
                     browser_snapshot: browserSnapshot,
                 })
             });
+            if (!res.ok) {
+                finalAnswer = friendlyError(await res.text());
+                stopReason = 'backend_error';
+                break;
+            }
             step = await res.json();
         } catch (e) {
             console.error('Step decision request failed:', e);
@@ -1727,7 +1760,7 @@ async function runMultiStepLoop(taskDescription, plan, source = 'typed') {
             try {
                 const res2 = await fetch(`${API_BASE_URL}/api/agent/step`, {
                     method: "POST",
-                    headers: API_HEADERS,
+                    headers: await authedHeaders(),
                     body: JSON.stringify({
                         task_description: taskDescription,
                         session_id: sessionId,

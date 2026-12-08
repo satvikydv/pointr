@@ -675,4 +675,81 @@ async function init() {
     render();
 }
 
+// ---------------------------------------------------------------------------
+// Pointr account (hosted plans; commands/account.rs). Offered only when the
+// backend has accounts switched on, which its /health reports.
+
+const accountSection = document.getElementById('account-section');
+const accountDivider = document.getElementById('account-divider');
+const accountSignedIn = document.getElementById('account-signed-in');
+const accountSignedOut = document.getElementById('account-signed-out');
+const accountEmail = document.getElementById('account-email');
+const accountHint = document.getElementById('account-hint');
+const ACCOUNT_HINT_SIGNED_OUT = accountHint.textContent;
+
+function resetTime(iso) {
+    const at = new Date(iso);
+    return isNaN(at) ? 'midnight UTC' : at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+async function renderAccount(status) {
+    accountSignedIn.classList.toggle('hidden', !status.signed_in);
+    accountSignedOut.classList.toggle('hidden', status.signed_in);
+    if (!status.signed_in) {
+        accountHint.textContent = ACCOUNT_HINT_SIGNED_OUT;
+        return;
+    }
+    accountEmail.textContent = status.email || 'Signed in';
+    const plan = (status.plan || 'free').replace(/^./, (c) => c.toUpperCase());
+    accountHint.textContent = `${plan} plan.`;
+    try {
+        const me = await invoke('account_usage');
+        const c = me.credits;
+        accountHint.textContent = `${plan} plan: ${c.remaining} of ${c.allowance} credits left today, back to full at ${resetTime(c.resets_at)}. Requests that use your own key don't use credits.`;
+    } catch (e) {
+        console.warn('account_usage failed:', e);
+    }
+}
+
+async function initAccount() {
+    try {
+        const { base_url } = await invoke('get_api_config');
+        const health = await (await fetch(`${base_url}/health`)).json();
+        if (!health.accounts) return;
+    } catch (e) {
+        return; // backend unreachable: nothing to sign in to right now
+    }
+    accountSection.classList.remove('hidden');
+    accountDivider.classList.remove('hidden');
+    renderAccount(await invoke('account_status'));
+}
+
+for (const provider of ['google', 'github']) {
+    document.getElementById(`btn-signin-${provider}`).addEventListener('click', async () => {
+        try {
+            await invoke('account_sign_in', { provider });
+            accountHint.textContent = 'Finish signing in in your browser, then come back here.';
+        } catch (e) {
+            accountHint.textContent = `${e}`;
+        }
+    });
+}
+
+document.getElementById('btn-account-signout').addEventListener('click', async () => {
+    await invoke('account_sign_out').catch((e) => console.error('Sign out failed:', e));
+});
+
+listen('account-changed', (event) => renderAccount(event.payload));
+listen('account-error', () => {
+    accountHint.textContent = "Sign-in didn't finish. Try again.";
+});
+
+// Credits change as Pointr is used: refresh whenever Settings is opened.
+window.addEventListener('focus', () => {
+    if (!accountSection.classList.contains('hidden')) {
+        invoke('account_status').then(renderAccount).catch(() => {});
+    }
+});
+
 init();
+initAccount();

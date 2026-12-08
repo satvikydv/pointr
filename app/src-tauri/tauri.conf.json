@@ -65,6 +65,13 @@
       "csp": null
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["pointr"]
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],

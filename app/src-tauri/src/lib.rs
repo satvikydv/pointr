@@ -335,6 +335,12 @@ pub fn run() {
     set_dpi_awareness();
 
     tauri::Builder::default()
+        // Must be the first plugin: a second launch (e.g. Windows opening a
+        // pointr:// sign-in link) hands its arguments to the running app and
+        // exits; with the deep-link feature those links reach on_open_url.
+        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
+        .plugin(tauri_plugin_deep_link::init())
+        .manage(commands::account::AccountState::default())
         .manage(Mutex::new(CaptureState {
             image_bytes: Vec::new(),
             monitor: None,
@@ -421,9 +427,29 @@ pub fn run() {
             enable_escape_dismiss,
             disable_escape_dismiss,
             enable_resume_keys,
-            disable_resume_keys
+            disable_resume_keys,
+            commands::account::account_sign_in,
+            commands::account::account_sign_out,
+            commands::account::account_status,
+            commands::account::account_usage,
+            commands::account::account_bearer
         ])
         .setup(|app| {
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                // Installed builds get the scheme from the installer; this
+                // also points it at a dev build, so sign-in works there too.
+                #[cfg(windows)]
+                if let Err(e) = app.deep_link().register_all() {
+                    eprintln!("[account] couldn't register pointr:// links: {}", e);
+                }
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        commands::account::handle_deep_link(&handle, url.as_str());
+                    }
+                });
+            }
             use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
             // Primary: single press, immediate capture + analyze, no region select.
             let primary = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);

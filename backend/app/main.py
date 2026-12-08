@@ -102,4 +102,5 @@ app.include_router(auth.me_router, prefix="/api", dependencies=[Depends(verify_c
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    # `accounts` tells the desktop app whether to offer sign-in at all.
+    return {"status": "ok", "accounts": settings.accounts_enabled}
