@@ -12,3 +12,8 @@ structlog
 mcp
 pypdf
 openai
+# Accounts (billing phase 2): Postgres driver and session tokens. httpx2
+# is the HTTP client the openai SDK already uses; the OAuth calls use it too.
+asyncpg
+pyjwt
+httpx2

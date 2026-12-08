@@ -86,13 +86,32 @@ def cost_usd(u: Usage, day: dt.date | None = None) -> float | None:
 _meta: contextvars.ContextVar[dict | None] = contextvars.ContextVar("usage_meta", default=None)
 
 
-def begin(kind: str, byok: bool = True) -> dict:
+def begin(kind: str, byok: bool = True, user_id: str | None = None) -> dict:
     """Marks the start of a request of this kind (ask, explain, agent_step,
     agent_task). Every model call made in the same context afterwards is
-    logged under it. Everything is BYOK today: there is no server key."""
+    logged under it. `byok` is False only for a request running on Pointr's
+    key; `user_id` is the signed-in account, if any. The user id goes to the
+    sinks (billing) but never into the stdout line."""
     meta = {"kind": kind, "request_id": uuid.uuid4().hex[:12], "byok": byok}
+    if user_id:
+        meta["_user_id"] = user_id
     _meta.set(meta)
     return meta
+
+
+# Called with every recorded call (the logged line, the Usage, the user id):
+# billing registers one to charge credits and write the ledger.
+_sinks: list = []
+
+
+def add_sink(fn) -> None:
+    if fn not in _sinks:
+        _sinks.append(fn)
+
+
+def remove_sink(fn) -> None:
+    if fn in _sinks:
+        _sinks.remove(fn)
 
 
 def tag(**fields) -> None:
@@ -149,10 +168,11 @@ def record(u: Usage | None) -> None:
         return
     try:
         meta = _meta.get() or {"kind": "untagged"}
+        user_id = meta.get("_user_id")
         cost = cost_usd(u)
         line = {
             "event": "llm_usage",
-            **meta,
+            **{k: v for k, v in meta.items() if not k.startswith("_")},
             "provider": u.provider,
             "model": u.model,
             "input_tokens": u.input_tokens,
@@ -164,3 +184,9 @@ def record(u: Usage | None) -> None:
         print(json.dumps(line), flush=True)
     except Exception as e:  # pragma: no cover - defensive
         print(f"[usage] failed to record: {e}", flush=True)
+        return
+    for sink in list(_sinks):
+        try:
+            sink(line, u, user_id)
+        except Exception as e:
+            print(f"[usage] sink failed: {e}", flush=True)

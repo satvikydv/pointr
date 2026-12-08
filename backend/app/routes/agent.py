@@ -1,7 +1,7 @@
 import base64
 import json
 import re
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, HTTPException
 from celery.result import AsyncResult
 from app.models.agent import (
     AgentTaskRequest, AgentTaskResponse, AgentTaskStatusResponse,
@@ -9,6 +9,8 @@ from app.models.agent import (
 )
 from app.worker.tasks import run_agent_task
 from app.services import usage
+from app.accounts.billing import admit, _own_key
+from app.config import settings
 from app.services.llm import get_llm
 from app.rate_limit import rate_limit
 from app.services.session_memory import arecord_exchange
@@ -157,6 +159,10 @@ def _build_step_prompt(
 
 @router.post("/task", response_model=AgentTaskResponse, dependencies=[Depends(rate_limit)])
 async def create_agent_task(request: AgentTaskRequest):
+    # Agent tasks (web search, GitHub, files) run in the worker and are a
+    # paid feature later; on Pointr's key they aren't offered yet.
+    if settings.accounts_enabled and not _own_key(request):
+        raise HTTPException(status_code=403, detail={"error": "own_key_required", "feature": "agent_task"})
     # Resolved here, in the API process that holds the stage, before the
     # screenshot is handed to the Celery worker (a separate process).
     resolve_screenshot(request)
@@ -192,9 +198,10 @@ async def get_agent_task_status(task_id: str):
 # the automation runs (the client drives the loop, awaiting one step at a
 # time), unlike the normal agent task which is fine polled over ~1-2s.
 @router.post("/step", response_model=AgentStepResponse, dependencies=[Depends(rate_limit)])
-async def agent_step(request: AgentStepRequest):
-    usage.begin("agent_step")
-    gemini = get_llm(request.provider, request.model, request.gemini_api_key, request.openai_api_key)
+async def agent_step(request: AgentStepRequest, authorization: str | None = Header(default=None)):
+    adm = await admit(request, "agent_step", authorization, get_llm)
+    usage.begin("agent_step", byok=adm.byok, user_id=adm.user_id)
+    gemini = adm.llm
     prompt = _build_step_prompt(
         request.task_description, request.plan, request.completed_steps, stuck=request.stuck_on_repeat,
         browser_snapshot=request.browser_snapshot,

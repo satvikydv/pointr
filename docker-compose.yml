@@ -7,7 +7,19 @@ services:
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.1-flash-lite}
       - REDIS_URL=redis://redis:6379/0
       - MARKER_MODE=${MARKER_MODE:-burned_in}
-    depends_on: [redis]
+      # Accounts and credits: off unless ACCOUNTS_ENABLED=true in .env. Locally
+      # they use the postgres service below; production points DATABASE_URL
+      # at Neon.
+      - ACCOUNTS_ENABLED=${ACCOUNTS_ENABLED:-false}
+      - DATABASE_URL=${DATABASE_URL:-postgresql://pointr:pointr@postgres:5432/pointr}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:8000}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
+      - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    depends_on: [redis, postgres]
 
   worker:
     build: ./backend
@@ -35,3 +47,18 @@ services:
   redis:
     image: redis:7-alpine
     ports: ["6379:6379"]
+
+  # Local stand-in for Neon, for developing accounts. Not in the production
+  # compose file: production uses Neon through DATABASE_URL.
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=pointr
+      - POSTGRES_PASSWORD=pointr
+      - POSTGRES_DB=pointr
+    ports: ["5432:5432"]
+    volumes:
+      - pointr-pg:/var/lib/postgresql/data
+
+volumes:
+  pointr-pg:
