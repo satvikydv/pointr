@@ -23,7 +23,7 @@
         overflow: hidden;
       }
       #panel {
-        width: 420px;
+        width: 100vw;
         /* Fills whatever the OS window's actual height is — a hardcoded px
            value here previously drifted out of sync with tauri.conf.json's
            window height (560 vs. the real 640) without anyone noticing. */
@@ -87,7 +87,46 @@
         min-height: 0;
         position: relative;
         display: flex;
+        flex-direction: row;
+      }
+      /* Vertical tabs: one group of settings at a time. */
+      #tabs {
+        width: 150px;
+        flex-shrink: 0;
+        display: flex;
         flex-direction: column;
+        gap: 2px;
+        padding: 14px 10px;
+        border-right: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      #tabs .tab {
+        text-align: left;
+        font: inherit;
+        font-size: 13px;
+        color: rgba(255, 255, 255, 0.6);
+        background: transparent;
+        border: none;
+        border-radius: 7px;
+        padding: 8px 10px;
+        cursor: pointer;
+      }
+      #tabs .tab:hover {
+        background: rgba(255, 255, 255, 0.05);
+        color: rgba(255, 255, 255, 0.85);
+      }
+      #tabs .tab.active {
+        background: rgba(91, 140, 255, 0.16);
+        color: #fff;
+        font-weight: 600;
+      }
+      .pane-title {
+        font-size: 16px;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.95);
+        margin-bottom: 16px;
+      }
+      #scroll-fade {
+        left: 150px !important;
       }
       #content {
         flex: 1;
@@ -456,7 +495,38 @@
       </div>
 
       <div id="body">
+      <nav id="tabs">
+        <button class="tab" data-tab="general">General</button>
+        <button class="tab" data-tab="personal">Personalisation</button>
+        <button class="tab" data-tab="account">Account</button>
+        <button class="tab" data-tab="model">AI model</button>
+        <button class="tab" data-tab="connections">Connections</button>
+      </nav>
       <div id="content">
+      <section class="tab-pane hidden" data-pane="general">
+        <div class="pane-title">General</div>
+        <div class="section-label">On-screen actions</div>
+        <div class="segmented" id="permission-picker">
+          <button data-permission="off">Off</button>
+          <button data-permission="ask">Always ask</button>
+          <button data-permission="allow">Always allow</button>
+        </div>
+        <div class="toggle-hint" id="permission-hint"></div>
+
+        <div class="divider"></div>
+
+        <div class="toggle-row">
+          <div class="toggle-title">Share anonymous usage data</div>
+          <div id="telemetry-toggle-track">
+            <div id="telemetry-toggle-knob"></div>
+          </div>
+        </div>
+        <div class="toggle-hint">Sends which features get used and when something errors, nothing else. No screenshots, queries, file contents, or tokens ever leave your machine. Off by default.</div>
+
+      </section>
+
+      <section class="tab-pane hidden" data-pane="personal">
+        <div class="pane-title">Personalisation</div>
         <div class="toggle-row">
           <div class="toggle-title">Read answers aloud</div>
           <div id="toggle-track">
@@ -467,13 +537,16 @@
 
         <div class="divider"></div>
 
-        <div class="section-label">On-screen actions</div>
-        <div class="segmented" id="permission-picker">
-          <button data-permission="off">Off</button>
-          <button data-permission="ask">Always ask</button>
-          <button data-permission="allow">Always allow</button>
+        <div id="voice-section">
+          <div class="section-label">Narration voice</div>
+          <div id="voice-picker-wrap">
+            <div id="voice-trigger">
+              <div class="label" id="voice-trigger-label">Loading voices…</div>
+              <div class="chevron"></div>
+            </div>
+            <div id="voice-dropdown" class="hidden"></div>
+          </div>
         </div>
-        <div class="toggle-hint" id="permission-hint"></div>
 
         <div class="divider"></div>
 
@@ -494,32 +567,11 @@
         <div id="voice-progress" class="voice-progress hidden"><div id="voice-progress-bar"></div></div>
         <div class="toggle-hint" id="voice-hint"></div>
 
-        <div class="divider"></div>
+      </section>
 
-        <div class="toggle-row">
-          <div class="toggle-title">Share anonymous usage data</div>
-          <div id="telemetry-toggle-track">
-            <div id="telemetry-toggle-knob"></div>
-          </div>
-        </div>
-        <div class="toggle-hint">Sends which features get used and when something errors, nothing else. No screenshots, queries, file contents, or tokens ever leave your machine. Off by default.</div>
-
-        <div class="divider"></div>
-
-        <div id="voice-section">
-          <div class="section-label">Narration voice</div>
-          <div id="voice-picker-wrap">
-            <div id="voice-trigger">
-              <div class="label" id="voice-trigger-label">Loading voices…</div>
-              <div class="chevron"></div>
-            </div>
-            <div id="voice-dropdown" class="hidden"></div>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-
-        <!-- Shown only when the backend offers accounts (its /health says so). -->
+      <section class="tab-pane hidden" data-pane="account">
+        <div class="pane-title">Account</div>
+        <!-- Filled in only when the backend offers accounts (its /health says so). -->
         <div id="account-section" class="hidden">
           <div class="section-label">Pointr account</div>
           <div id="account-signed-in" class="connected-row hidden">
@@ -529,12 +581,26 @@
           <div id="account-signed-out" class="key-row">
             <button id="btn-signin-google" class="btn-key-connect">Sign in with Google</button>
           </div>
-          <div class="toggle-hint" id="account-hint">Sign in to use Pointr without an API key, on a free daily allowance. Requests that use your own key below stay free and unlimited.</div>
-        </div>
-        <div id="account-divider" class="divider hidden"></div>
+          <div class="toggle-hint" id="account-hint">Sign in to use Pointr without an API key, on a free daily allowance. Requests on your own key (AI model tab) stay free and unlimited.</div>
 
+          <!-- Only when signed in and an own key is saved (settings.js renderPayWith). -->
+          <div id="pay-section" class="hidden">
+            <div class="divider"></div>
+            <div class="section-label">Pay for questions with</div>
+            <div class="segmented" id="pay-picker">
+              <button data-pay="key">My API key</button>
+              <button data-pay="credits">Pointr credits</button>
+            </div>
+            <div class="toggle-hint" id="pay-hint"></div>
+          </div>
+        </div>
+        <div id="account-unavailable" class="toggle-hint">Pointr accounts aren't available right now. Add your own API key in the AI model tab.</div>
+      </section>
+
+      <section class="tab-pane hidden" data-pane="model">
+        <div class="pane-title">AI model</div>
         <div id="model-section">
-          <div class="section-label">AI model</div>
+          <div class="section-label">Provider and model</div>
           <div class="segmented" id="provider-picker">
             <button data-provider="gemini">Gemini</button>
             <button data-provider="openai">OpenAI</button>
@@ -577,8 +643,10 @@
           <div class="toggle-hint">Needed only when the model provider is OpenAI. Billed to your own OpenAI account. Stored encrypted on this device (DPAPI), never written anywhere else.</div>
         </div>
 
-        <div class="divider"></div>
+      </section>
 
+      <section class="tab-pane hidden" data-pane="connections">
+        <div class="pane-title">Connections</div>
         <div id="tavily-section">
           <div class="section-label">Tavily API key (optional)</div>
           <div id="tavily-connected-row" class="connected-row hidden">
@@ -606,6 +674,8 @@
           </div>
           <div class="toggle-hint">Lets the agent read repos, issues, pull requests, and commits on your behalf. Read-only: a fine-grained token with read access is enough. Stored encrypted on this device (DPAPI), never written anywhere else.</div>
         </div>
+      </section>
+
       </div>
       <div id="scroll-fade"></div>
       </div>
