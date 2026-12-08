@@ -724,7 +724,8 @@ async function initAccount() {
     renderAccount(await invoke('account_status'));
 }
 
-for (const provider of ['google', 'github']) {
+// Google only for now; the backend also supports GitHub (oauth.py).
+for (const provider of ['google']) {
     document.getElementById(`btn-signin-${provider}`).addEventListener('click', async () => {
         try {
             await invoke('account_sign_in', { provider });

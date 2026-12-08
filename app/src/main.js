@@ -1121,7 +1121,7 @@ async function askSetupChoiceIfNeeded() {
     await disableEscapeDismiss();
 
     const choice = await new Promise((resolve) => {
-        const keys = { g: 'google', h: 'github', k: 'key', escape: 'later' };
+        const keys = { g: 'google', k: 'key', escape: 'later' };
         const finish = (value) => {
             document.removeEventListener('keydown', onKey);
             box.removeEventListener('click', onClick);
@@ -1146,7 +1146,7 @@ async function askSetupChoiceIfNeeded() {
     await enableEscapeDismiss();
 
     try {
-        if (choice === 'google' || choice === 'github') {
+        if (choice === 'google') {
             await invoke('account_sign_in', { provider: choice });
         } else if (choice === 'key') {
             await invoke('open_settings');
