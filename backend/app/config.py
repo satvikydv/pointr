@@ -64,5 +64,9 @@ class Settings(BaseSettings):
     # A request is admitted only if the account has at least this many
     # credits left: the typical cost of that kind of request.
     typical_credits: dict[str, int] = {"ask": 5, "explain": 10, "agent_step": 5}
+    # Abuse limits (accounts/abuse.py).
+    user_rate_limit_per_minute: int = 20
+    max_free_accounts_per_device: int = 2
+    blocked_email_domains: list[str] = []
 
 settings = Settings()

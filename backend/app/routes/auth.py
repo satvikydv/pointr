@@ -19,9 +19,9 @@ from urllib.parse import urlencode
 import httpx2 as httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.accounts import billing, credits, kv, oauth, runtime, tokens
+from app.accounts import abuse, billing, credits, kv, oauth, runtime, tokens
 from app.config import settings
 from app.rate_limit import rate_limit
 from app.security import verify_client_key
@@ -81,7 +81,17 @@ async def callback(provider: str, request: Request, code: str = "", state: str =
         print(f"[auth] {provider} sign-in failed: {e}", flush=True)
         return _page("Sign-in failed", "Something went wrong talking to the provider. Try again from Pointr.")
 
-    user = await runtime.state.store.upsert_user(identity.provider, identity.provider_user_id, identity.email)
+    store = runtime.state.store
+    key = abuse.email_key(identity.email)
+    if await store.find_user(identity.provider, identity.provider_user_id) is None:
+        # A new account: one per verified, non-disposable inbox.
+        refusal = abuse.new_account_refusal(identity.email)
+        if refusal:
+            return _page(*refusal)
+        other = await store.find_by_email_key(key)
+        if other:
+            return _page(*abuse.duplicate_email_message(other["provider"]))
+    user = await store.upsert_user(identity.provider, identity.provider_user_id, identity.email, key)
     one_time = tokens.new_code()
     await kv.put(f"authcode:{one_time}", {"user_id": user["id"]}, CODE_TTL)
     target = "pointr://auth?" + urlencode({"code": one_time, "state": pending["app_state"]})
@@ -90,6 +100,9 @@ async def callback(provider: str, request: Request, code: str = "", state: str =
 
 class CodeBody(BaseModel):
     code: str
+    # Hashed machine id from the app (never the raw id), for the per-device
+    # cap on free accounts.
+    device: str = Field(min_length=16, max_length=128)
 
 
 class RefreshBody(BaseModel):
@@ -120,6 +133,7 @@ async def exchange(body: CodeBody):
     user = await runtime.state.store.get_user(found["user_id"])
     if not user:
         raise HTTPException(status_code=401, detail={"error": "invalid_code"})
+    await abuse.check_device(runtime.state.store, body.device, user)
     return await _session_for(user)
 
 

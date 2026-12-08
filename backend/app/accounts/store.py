@@ -49,6 +49,17 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS usage_ledger_user_day ON usage_ledger (user_id, created_at);
+-- The email with aliases folded away (abuse.email_key): one account per inbox.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_key text;
+CREATE INDEX IF NOT EXISTS users_email_key ON users (email_key);
+-- Which accounts signed in on which device (a hashed machine id), to cap
+-- free accounts per device.
+CREATE TABLE IF NOT EXISTS devices (
+    device_id text NOT NULL,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    first_seen timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (device_id, user_id)
+);
 """
 
 
@@ -76,17 +87,40 @@ class PgStore:
         async with self.pool.acquire() as con:
             await con.execute(SCHEMA)
 
-    async def upsert_user(self, provider: str, provider_user_id: str, email: str | None) -> dict:
+    async def upsert_user(self, provider: str, provider_user_id: str, email: str | None,
+                          email_key: str | None = None) -> dict:
         row = await self.pool.fetchrow(
             """
-            INSERT INTO users (provider, provider_user_id, email) VALUES ($1, $2, $3)
+            INSERT INTO users (provider, provider_user_id, email, email_key) VALUES ($1, $2, $3, $4)
             ON CONFLICT (provider, provider_user_id)
-            DO UPDATE SET email = COALESCE(EXCLUDED.email, users.email)
+            DO UPDATE SET email = COALESCE(EXCLUDED.email, users.email),
+                          email_key = COALESCE(EXCLUDED.email_key, users.email_key)
             RETURNING id::text, plan, email, topup_credits
             """,
-            provider, provider_user_id, email,
+            provider, provider_user_id, email, email_key,
         )
         return dict(row)
+
+    async def find_user(self, provider: str, provider_user_id: str) -> dict | None:
+        row = await self.pool.fetchrow(
+            "SELECT id::text, plan, email, topup_credits FROM users WHERE provider = $1 AND provider_user_id = $2",
+            provider, provider_user_id)
+        return dict(row) if row else None
+
+    async def find_by_email_key(self, email_key: str) -> dict | None:
+        """Any account already holding this inbox, with its provider."""
+        row = await self.pool.fetchrow(
+            "SELECT id::text, provider FROM users WHERE email_key = $1 LIMIT 1", email_key)
+        return dict(row) if row else None
+
+    async def device_users(self, device_id: str) -> set[str]:
+        rows = await self.pool.fetch("SELECT user_id::text FROM devices WHERE device_id = $1", device_id)
+        return {r["user_id"] for r in rows}
+
+    async def link_device(self, device_id: str, user_id: str):
+        await self.pool.execute(
+            "INSERT INTO devices (device_id, user_id) VALUES ($1, $2::uuid) ON CONFLICT DO NOTHING",
+            device_id, user_id)
 
     async def get_user(self, user_id: str) -> dict | None:
         row = await self.pool.fetchrow(

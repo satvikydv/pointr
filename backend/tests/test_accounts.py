@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app.accounts import billing, credits, oauth, runtime, tokens  # noqa: E402
+from app.accounts import abuse, billing, credits, oauth, runtime, tokens  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.main import app  # noqa: E402
 from app.rate_limit import rate_limit  # noqa: E402
@@ -67,18 +67,37 @@ class FakeRedis:
 
 class MemoryStore:
     def __init__(self):
-        self.users, self.sessions, self.ledger = {}, {}, []
+        self.users, self.sessions, self.ledger, self.devices = {}, {}, [], set()
         self.fail_reads = False
 
-    async def upsert_user(self, provider, provider_user_id, email):
+    async def upsert_user(self, provider, provider_user_id, email, email_key=None):
         for u in self.users.values():
             if (u["provider"], u["provider_user_id"]) == (provider, provider_user_id):
                 u["email"] = email or u["email"]
+                u["email_key"] = email_key or u["email_key"]
                 return self._public(u)
         uid = f"00000000-0000-0000-0000-{len(self.users) + 1:012d}"
         self.users[uid] = {"id": uid, "provider": provider, "provider_user_id": provider_user_id,
-                           "email": email, "plan": "free", "topup_credits": 0}
+                           "email": email, "email_key": email_key, "plan": "free", "topup_credits": 0}
         return self._public(self.users[uid])
+
+    async def find_user(self, provider, provider_user_id):
+        for u in self.users.values():
+            if (u["provider"], u["provider_user_id"]) == (provider, provider_user_id):
+                return self._public(u)
+        return None
+
+    async def find_by_email_key(self, email_key):
+        for u in self.users.values():
+            if email_key and u["email_key"] == email_key:
+                return {"id": u["id"], "provider": u["provider"]}
+        return None
+
+    async def device_users(self, device_id):
+        return {uid for d, uid in self.devices if d == device_id}
+
+    async def link_device(self, device_id, user_id):
+        self.devices.add((device_id, user_id))
 
     def _public(self, u):
         return {k: u[k] for k in ("id", "plan", "email", "topup_credits")}
@@ -213,6 +232,22 @@ class OAuthTests(Base):
         http = self.fake_http({"https://oauth2.googleapis.com/token": (400, {"error": "invalid_grant"})})
         with self.assertRaises(oauth.OAuthError):
             run(oauth.exchange_code("google", "c", "v", http))
+
+
+class AbuseTests(Base):
+    def test_email_key_folds_aliases(self):
+        self.assertEqual(abuse.email_key("Jane.Doe+x@GoogleMail.com"), "janedoe@gmail.com")
+        self.assertEqual(abuse.email_key("jane.doe+x@work.io"), "jane.doe@work.io")
+        self.assertIsNone(abuse.email_key(None))
+        self.assertIsNone(abuse.email_key("not-an-email"))
+
+    def test_disposable_domains_and_extra_blocklist(self):
+        self.assertTrue(abuse.is_disposable("a@guerrillamail.com"))
+        self.assertTrue(abuse.is_disposable("a@sub.mailinator.com"))
+        self.assertFalse(abuse.is_disposable("a@notmailinator.com"))
+        self.assertFalse(abuse.is_disposable("a@example.org"))
+        with mock.patch.object(settings, "blocked_email_domains", ["Example.org"]):
+            self.assertTrue(abuse.is_disposable("a@example.org"))
 
 
 class CreditTests(Base):
@@ -369,7 +404,7 @@ class RouteTests(Base):
         app.dependency_overrides.clear()
         super().tearDown()
 
-    def sign_in(self, provider="google", uid="g-1", email="me@x.y"):
+    def callback(self, provider="google", uid="g-1", email="me@x.y"):
         res = self.client.get("/auth/start", params={"provider": provider, "app_state": "a" * 24})
         self.assertEqual(res.status_code, 302)
         state = parse_qs(urlparse(res.headers["location"]).query)["state"][0]
@@ -383,13 +418,17 @@ class RouteTests(Base):
         with mock.patch.object(oauth, "exchange_code", exchange_code), \
              mock.patch.object(oauth, "fetch_identity", fetch_identity):
             page = self.client.get(f"/auth/callback/{provider}", params={"code": "c", "state": state})
-        self.assertEqual(page.status_code, 200)
+        return page, state
+
+    def sign_in(self, provider="google", uid="g-1", email="me@x.y", device="d" * 32, expect=200):
+        page, state = self.callback(provider, uid, email)
+        self.assertEqual(page.status_code, 200, page.text)
         target = page.text.split('url=')[1].split('"')[0].replace("&amp;", "&")
         q = parse_qs(urlparse(target).query)
         self.assertTrue(target.startswith("pointr://auth?"))
         self.assertEqual(q["state"][0], "a" * 24)
-        res = self.client.post("/auth/exchange", json={"code": q["code"][0]})
-        self.assertEqual(res.status_code, 200)
+        res = self.client.post("/auth/exchange", json={"code": q["code"][0], "device": device})
+        self.assertEqual(res.status_code, expect, res.text)
         return res.json(), q["code"][0], state
 
     def test_full_sign_in(self):
@@ -397,7 +436,7 @@ class RouteTests(Base):
         self.assertEqual(session["user"]["email"], "me@x.y")
         self.assertEqual(session["user"]["plan"], "free")
         # The one-time code and the OAuth state are both single use.
-        self.assertEqual(self.client.post("/auth/exchange", json={"code": code}).status_code, 401)
+        self.assertEqual(self.client.post("/auth/exchange", json={"code": code, "device": "d" * 32}).status_code, 401)
         replay = self.client.get("/auth/callback/google", params={"code": "c", "state": state})
         self.assertIn("Sign-in expired", replay.text)
         me = self.client.get("/api/me", headers={"Authorization": "Bearer " + session["access_token"]})
@@ -460,6 +499,54 @@ class RouteTests(Base):
                                    headers={"Authorization": "Bearer " + session["access_token"]})
         self.assertEqual(res.status_code, 402)
         self.assertEqual(res.json()["detail"]["error"], "out_of_credits")
+
+    def test_new_account_needs_a_verified_regular_email(self):
+        page, _ = self.callback(email=None)
+        self.assertIn("Verified email needed", page.text)
+        page, _ = self.callback(uid="g-2", email="x@mailinator.com")
+        self.assertIn("Email not accepted", page.text)
+        page, _ = self.callback(uid="g-3", email="x@eu.yopmail.com")
+        self.assertIn("Email not accepted", page.text)
+        self.assertEqual(self.store.users, {})
+
+    def test_existing_account_signs_in_even_without_an_email(self):
+        self.sign_in(uid="g-1", email="me@x.y")
+        self.sign_in(uid="g-1", email=None)
+
+    def test_one_account_per_inbox_across_providers_and_aliases(self):
+        self.sign_in(provider="google", uid="g-1", email="Jane.Doe@gmail.com")
+        for email in ("janedoe@gmail.com", "jane.doe+pointr@googlemail.com"):
+            page, _ = self.callback(provider="github", uid="h-1", email=email)
+            self.assertIn("Sign in with Google instead", page.text)
+        self.assertEqual(len(self.store.users), 1)
+
+    def test_free_accounts_per_device_are_capped(self):
+        self.sign_in(uid="g-1", email="a@x.y")
+        self.sign_in(uid="g-2", email="b@x.y")
+        res, _, _ = self.sign_in(uid="g-3", email="c@x.y", expect=403)
+        self.assertEqual(res["detail"]["error"], "device_limit")
+        # The ones already on this device keep working, and other devices are unaffected.
+        self.sign_in(uid="g-1", email="a@x.y")
+        self.sign_in(uid="g-3", email="c@x.y", device="e" * 32)
+
+    def test_exchange_needs_a_device(self):
+        page, _ = self.callback()
+        code = parse_qs(urlparse(page.text.split('url=')[1].split('"')[0].replace("&amp;", "&")).query)["code"][0]
+        self.assertEqual(self.client.post("/auth/exchange", json={"code": code}).status_code, 422)
+
+    def test_hosted_requests_are_rate_limited_per_account(self):
+        session, _, _ = self.sign_in()
+        auth = {"Authorization": "Bearer " + session["access_token"]}
+        with mock.patch.object(settings, "user_rate_limit_per_minute", 2), \
+             mock.patch.object(analyze, "get_llm", return_value=HostedLLM()), \
+             mock.patch.object(analyze, "arecord_exchange", mock.AsyncMock()), \
+             mock.patch.object(analyze, "build_session_context_block", mock.AsyncMock(return_value="")):
+            codes = [self.client.post("/api/analyze-explain-stream", json=body(), headers=auth).status_code
+                     for _ in range(3)]
+            own_key = self.client.post("/api/analyze-explain-stream", json=body(openai_api_key="sk-user"),
+                                       headers=auth).status_code
+        self.assertEqual(codes, [200, 200, 429])
+        self.assertEqual(own_key, 200)  # requests on the user's own key aren't counted
 
     def test_agent_tasks_need_an_own_key_when_accounts_are_on(self):
         res = self.client.post("/api/agent/task", json={"task_description": "x", "session_id": "s", "provider": "openai"})

@@ -49,6 +49,18 @@ class PgStoreTests(unittest.TestCase):
             self.assertEqual((await store.get_user(a["id"]))["email"], "me@x.y")
             self.assertIsNone(await store.get_user(str(uuid.uuid4())))
 
+            # Email keys and lookups used by the abuse checks.
+            await store.upsert_user("google", "g-1", None, "me@x.y")
+            self.assertEqual((await store.find_user("google", "g-1"))["id"], a["id"])
+            self.assertIsNone(await store.find_user("google", "nobody"))
+            self.assertEqual(await store.find_by_email_key("me@x.y"), {"id": a["id"], "provider": "google"})
+            self.assertIsNone(await store.find_by_email_key("else@x.y"))
+            self.assertEqual(await store.device_users("dev-1"), set())
+            await store.link_device("dev-1", a["id"])
+            await store.link_device("dev-1", a["id"])  # twice is fine
+            await store.link_device("dev-1", other["id"])
+            self.assertEqual(await store.device_users("dev-1"), {a["id"], other["id"]})
+
             later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=30)
             await store.create_session(a["id"], "h1", later)
             self.assertEqual(await store.rotate_session("h1", "h2", later), a["id"])

@@ -5,7 +5,7 @@ admit() runs before a model-calling route does any work:
   - the request brings its own key for its provider: BYOK, free and
     unlimited (signed in or not);
   - no key of its own: runs on Pointr's key, needs a signed-in account (401)
-    with enough credits left today (402).
+    with enough credits left today (402), within its per-minute limit (429).
 
 sink() is registered with services.usage: every model call made for a
 signed-in user is charged to their daily credits (hosted calls only; BYOK
@@ -18,7 +18,7 @@ from decimal import Decimal
 
 from fastapi import HTTPException
 
-from app.accounts import credits, runtime, tokens
+from app.accounts import abuse, credits, runtime, tokens
 from app.config import settings
 from app.services.llm import get_llm, normalize_provider
 
@@ -66,6 +66,7 @@ async def admit(req, kind: str, authorization: str | None, make_llm=get_llm) -> 
 
     if not claims:
         raise HTTPException(status_code=401, detail={"error": "sign_in_required"})
+    await abuse.user_rate_limit(user_id)
     left = await credits.remaining(user_id, plan)
     if left < settings.typical_credits.get(kind, 5):
         raise HTTPException(status_code=402, detail={
