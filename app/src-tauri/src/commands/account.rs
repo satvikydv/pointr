@@ -116,13 +116,25 @@ pub fn backend_error(status: reqwest::StatusCode, body: &str) -> String {
 }
 
 fn open_in_browser(url: &str) -> Result<(), String> {
-    // explorer.exe opens a URL in the default browser, with no shell parsing
-    // of the query string.
-    std::process::Command::new("explorer.exe")
-        .arg(url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Couldn't open the browser: {}", e))
+    // ShellExecuteW hands the URL to its registered handler (the default
+    // browser) as-is. `explorer.exe <url>` is not reliable for this: for
+    // some URLs with query strings it opens File Explorer instead.
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("Refusing to open a non-web URL".into());
+    }
+    let result = unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL)
+    };
+    // Values above 32 mean success.
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("Couldn't open the browser (code {})", result.0 as isize))
+    }
 }
 
 #[tauri::command]
