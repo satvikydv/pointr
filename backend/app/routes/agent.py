@@ -8,6 +8,7 @@ from app.models.agent import (
     AgentStepRequest, AgentStepResponse,
 )
 from app.worker.tasks import run_agent_task
+from app.services import usage
 from app.services.llm import get_llm
 from app.rate_limit import rate_limit
 from app.services.session_memory import arecord_exchange
@@ -192,6 +193,7 @@ async def get_agent_task_status(task_id: str):
 # time), unlike the normal agent task which is fine polled over ~1-2s.
 @router.post("/step", response_model=AgentStepResponse, dependencies=[Depends(rate_limit)])
 async def agent_step(request: AgentStepRequest):
+    usage.begin("agent_step")
     gemini = get_llm(request.provider, request.model, request.gemini_api_key, request.openai_api_key)
     prompt = _build_step_prompt(
         request.task_description, request.plan, request.completed_steps, stuck=request.stuck_on_repeat,

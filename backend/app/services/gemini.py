@@ -3,6 +3,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from app.config import settings
+from app.services import usage
 
 # Models that rejected the minimal-thinking setting (see _fast_config).
 _NO_FAST_THINKING: set[str] = set()
@@ -31,6 +32,7 @@ class GeminiService:
                 contents=[prompt, image_part],
                 config=config,
             )
+            usage.record(usage.from_gemini(self.model, response.usage_metadata))
             return response.text
         except Exception as e:
             import traceback
@@ -65,6 +67,7 @@ class GeminiService:
                 contents=[prompt],
                 config=config,
             )
+            usage.record(usage.from_gemini(self.model, response.usage_metadata))
             return response.text
         except Exception as e:
             if use_search and "RESOURCE_EXHAUSTED" in str(e):
@@ -94,6 +97,7 @@ class GeminiService:
                 contents=[prompt, image_part],
                 config=config,
             )
+            usage.record(usage.from_gemini(self.model, response.usage_metadata))
             return response.text
         except Exception as e:
             if use_search and "RESOURCE_EXHAUSTED" in str(e):
@@ -147,13 +151,18 @@ class GeminiService:
             print(f"[gemini] generate_content_stream returned after {time.monotonic() - start:.2f}s")
 
             first_chunk = True
+            last_usage = None
             async for chunk in response_stream:
                 if first_chunk:
                     print(f"[gemini] first chunk after {time.monotonic() - start:.2f}s")
                     first_chunk = False
+                # Each chunk's usage is the running total; the last one counts.
+                if getattr(chunk, "usage_metadata", None) is not None:
+                    last_usage = chunk.usage_metadata
                 if chunk.text:
                     yield chunk.text
             print(f"[gemini] stream fully done after {time.monotonic() - start:.2f}s total")
+            usage.record(usage.from_gemini(self.model, last_usage))
         except Exception as e:
             import traceback
             traceback.print_exc()

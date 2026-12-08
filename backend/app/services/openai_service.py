@@ -16,6 +16,8 @@ import base64
 
 from openai import APIStatusError, AsyncOpenAI, BadRequestError, OpenAI
 
+from app.services import usage
+
 # Error strings deliberately mirror GeminiService's ("Error communicating
 # with <provider>: <status> ...") so the client's disguised-error detection
 # and the upstream_status telemetry property work for both providers.
@@ -64,6 +66,7 @@ class OpenAIService:
             response = await self.async_client.responses.create(
                 model=self.model, input=_user_input(prompt, image_bytes), store=False, **kwargs,
             )
+            usage.record(usage.from_openai(self.model, getattr(response, "usage", None)))
             return response.output_text
         except Exception as e:
             import traceback
@@ -83,6 +86,7 @@ class OpenAIService:
             response = self.sync_client.responses.create(
                 model=self.model, input=_user_input(prompt, image_bytes), store=False,
             )
+            usage.record(usage.from_openai(self.model, getattr(response, "usage", None)))
             return response.output_text
         except Exception as e:
             import traceback
@@ -126,6 +130,9 @@ class OpenAIService:
             async for event in stream:
                 if event.type == "response.output_text.delta" and event.delta:
                     yield event.delta
+                elif event.type == "response.completed":
+                    # The final event carries the whole response, usage included.
+                    usage.record(usage.from_openai(self.model, getattr(event.response, "usage", None)))
         except Exception as e:
             import traceback
             traceback.print_exc()

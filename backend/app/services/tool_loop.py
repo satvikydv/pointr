@@ -17,6 +17,7 @@ import json
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
+from app.services import usage
 from app.services.llm import normalize_provider
 
 
@@ -67,6 +68,7 @@ async def _gemini_loop(api_key, model, prompt, image_bytes, tools, execute, max_
 
     for _ in range(max_steps):
         response = await client.aio.models.generate_content(model=model, contents=contents, config=config)
+        usage.record(usage.from_gemini(model, response.usage_metadata))
         fcs = response.function_calls
         if not fcs:
             return response.text
@@ -121,6 +123,7 @@ async def _openai_loop(api_key, model, prompt, image_bytes, tools, execute, max_
             # request rather than be looked up server-side.
             include=["reasoning.encrypted_content"],
         )
+        usage.record(usage.from_openai(model, getattr(response, "usage", None)))
         calls = [o for o in response.output if o.type == "function_call"]
         if not calls:
             return response.output_text

@@ -2,6 +2,7 @@ import base64
 import json
 import re
 from app.worker.celery_app import celery_app
+from app.services import usage
 from app.services.llm import api_key_for, get_llm
 from app.services.mcp_filesystem import run_agent_turn_with_filesystem_sync
 from app.services.github_mcp import run_agent_turn_with_github_sync
@@ -90,6 +91,7 @@ def run_agent_task(
     # in the container logs, and the privacy page promises user content
     # isn't retained there. (It used to log the first 40 characters.)
     print(f"[agent_task] clipboard_text len={len(clipboard_text)} has_screenshot={bool(screenshot_base64)}")
+    usage.begin("agent_task")
     # BYOK: prefer the key sent with this request (the user's own, from
     # Settings) and fall back to the server's own .env key — keeps local dev
     # and a future centralized deployment working without this being set.

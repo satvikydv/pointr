@@ -9,6 +9,7 @@ from app.models.analyze import AnalyzeRequest, AnalyzeResponse, PointerTarget, S
 from app.services.llm import get_llm
 from app.services.step_stream import JsonObjectStream, expand_steps
 from app.services import whiteboard
+from app.services import usage
 from app.services import screenshot_stage
 from app.services.session_memory import build_session_context_block, arecord_exchange
 from app.config import settings
@@ -56,6 +57,7 @@ POINTER_SENTINEL = "POINTER:"
 
 @router.post("/analyze-screen", response_model=AnalyzeResponse, dependencies=[Depends(rate_limit)])
 async def analyze_screen(request: AnalyzeRequest):
+    usage.begin("ask")
     resolve_screenshot(request)
     gemini = get_llm(request.provider, request.model, request.gemini_api_key, request.openai_api_key)
     try:
@@ -158,6 +160,8 @@ def _clamp_unit(value) -> float:
 
 
 async def _stream_analyze_events(request: AnalyzeRequest, gemini):
+    # Set here, not in the route: a streamed body runs after the route returns.
+    usage.begin("ask")
     prompt = await _build_stream_prompt(request)
     image_bytes = base64.b64decode(request.screenshot_base64)
 
@@ -361,6 +365,8 @@ EXPLAIN_ERROR_NARRATION = "Sorry, something went wrong putting that explanation 
 
 @router.post("/analyze-explain", response_model=StoryboardResponse, dependencies=[Depends(rate_limit)])
 async def analyze_explain(request: AnalyzeRequest):
+    usage.begin("explain")
+    usage.tag(whiteboard=whiteboard.forced(request.query_text)[0])
     """'explain: <topic>' mode — a short multi-step walkthrough (narration +
     optional point-at-marker per step) instead of one answer, played back
     sequentially by the client with TTS between steps. Non-streaming: kept
@@ -397,6 +403,9 @@ async def analyze_explain(request: AnalyzeRequest):
 
 
 async def _stream_explain_events(request: AnalyzeRequest, gemini):
+    # Set here, not in the route: a streamed body runs after the route returns.
+    usage.begin("explain")
+    usage.tag(whiteboard=whiteboard.forced(request.query_text)[0])
     image_bytes = base64.b64decode(request.screenshot_base64)
     prompt = _build_explain_prompt(request, await build_session_context_block(request), streaming=True)
 
@@ -412,6 +421,9 @@ async def _stream_explain_events(request: AnalyzeRequest, gemini):
                     step = _normalize_step(raw_step)
                     if step is None:
                         continue
+                    if step.board:
+                        # Whiteboard walkthroughs write longer output: priced separately.
+                        usage.tag(whiteboard=True)
                     if not narrations:
                         # Timing only, no content: what explain latency tuning is measured by.
                         print(f"[explain] {gemini.provider}/{gemini.model} fast={settings.explain_fast} "
