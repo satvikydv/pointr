@@ -91,6 +91,12 @@ struct PersistedSettings {
     account_email: Option<String>,
     #[serde(default)]
     account_plan: Option<String>,
+    /// What questions and explanations are paid with when both are set up:
+    /// "key" (the own API key, the default) or "credits" (the Pointr
+    /// account; the key stays stored but isn't sent). Agent tasks always use
+    /// the own key.
+    #[serde(default)]
+    pay_with: Option<String>,
 }
 
 fn default_speech_enabled() -> bool {
@@ -127,6 +133,7 @@ impl Default for PersistedSettings {
             account_refresh_encrypted: None,
             account_email: None,
             account_plan: None,
+            pay_with: None,
         }
     }
 }
@@ -820,6 +827,64 @@ pub(crate) fn has_own_key(app: &AppHandle) -> bool {
         "openai" => s.openai_api_key_encrypted.is_some(),
         _ => s.gemini_api_key_encrypted.is_some(),
     }
+}
+
+/// True when questions and explanations should run on the Pointr account
+/// even though an own key may be stored: chosen in Settings, and signed in.
+pub(crate) fn pays_with_credits(app: &AppHandle) -> bool {
+    let s = load_settings(app);
+    s.pay_with.as_deref() == Some("credits") && s.account_refresh_encrypted.is_some()
+}
+
+/// Whether questions and explanations go out with the user's own key.
+pub(crate) fn uses_own_key(app: &AppHandle) -> bool {
+    has_own_key(app) && !pays_with_credits(app)
+}
+
+/// The Gemini key for a question or explanation: empty when paying with
+/// credits, so the backend runs it on the account.
+pub(crate) fn answer_gemini_key(app: &AppHandle) -> String {
+    if pays_with_credits(app) {
+        return String::new();
+    }
+    get_gemini_key_for_request(app.clone()).unwrap_or_default()
+}
+
+/// llm_request_fields for a question or explanation: the OpenAI key is left
+/// out when paying with credits.
+pub(crate) fn answer_request_fields(app: &AppHandle) -> serde_json::Value {
+    let mut fields = llm_request_fields(app);
+    if pays_with_credits(app) {
+        fields["openai_api_key"] = serde_json::Value::String(String::new());
+    }
+    fields
+}
+
+#[derive(Serialize)]
+pub struct PayWith {
+    pay_with: String,
+    has_key: bool,
+    signed_in: bool,
+}
+
+#[tauri::command]
+pub fn get_pay_with(app: AppHandle) -> PayWith {
+    let s = load_settings(&app);
+    PayWith {
+        pay_with: if s.pay_with.as_deref() == Some("credits") { "credits" } else { "key" }.to_string(),
+        has_key: has_own_key(&app),
+        signed_in: s.account_refresh_encrypted.is_some(),
+    }
+}
+
+#[tauri::command]
+pub fn set_pay_with(app: AppHandle, pay_with: String) -> Result<(), String> {
+    if pay_with != "key" && pay_with != "credits" {
+        return Err("Unknown payment choice".into());
+    }
+    let mut s = load_settings(&app);
+    s.pay_with = Some(pay_with);
+    save_settings(&app, &s)
 }
 
 /// The signed-in Pointr account as stored: (refresh token, email, plan).

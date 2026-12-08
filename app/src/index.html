@@ -221,7 +221,14 @@
         </div>
         <div class="action-confirm-title">You've used today's free credits</div>
         <div id="credits-out-when" class="action-confirm-subtitle"></div>
-        <button type="button" class="setup-option" data-choice="key">
+        <button type="button" id="credits-out-switch" class="setup-option hidden" data-choice="switch">
+          <span class="action-confirm-key">K</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Switch to my API key</span>
+            <span class="setup-option-detail">Your key is already saved. Ask again and it runs on your key.</span>
+          </span>
+        </button>
+        <button type="button" id="credits-out-add" class="setup-option" data-choice="key">
           <span class="action-confirm-key">K</span>
           <span class="setup-option-text">
             <span class="setup-option-title">Use my own API key</span>

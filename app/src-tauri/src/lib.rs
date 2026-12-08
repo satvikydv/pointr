@@ -435,6 +435,8 @@ pub fn run() {
             commands::account::account_setup_needed,
             commands::account::open_settings,
             commands::account::account_meter,
+            commands::settings::get_pay_with,
+            commands::settings::set_pay_with,
             commands::account::account_bearer
         ])
         .setup(|app| {

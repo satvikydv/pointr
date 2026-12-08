@@ -1155,7 +1155,7 @@ async function showSetupChoice() {
         { g: 'google', k: 'key', escape: 'later' });
     try {
         if (choice === 'google') await invoke('account_sign_in', { provider: 'google' });
-        else if (choice === 'key') await invoke('open_settings');
+        else if (choice === 'key') await invoke('open_settings', { tab: 'model' });
     } catch (e) {
         console.error('[setup] Failed to start setup:', e);
     }
@@ -1182,13 +1182,26 @@ async function askSetupChoiceIfNeeded() {
 /// route, which works right away. Always ends with the overlay closed.
 async function showOutOfCredits(resetsAt) {
     const appWindow = Window.getCurrent();
-    document.getElementById('credits-out-when').textContent =
-        `They come back${resetPhrase(resetsAt)}. Add your own API key to keep going now.`;
+    // With a key already saved (paying with credits by choice), K switches
+    // back to it; otherwise K opens Settings to add one.
+    const pay = await invoke('get_pay_with').catch(() => null);
+    const canSwitch = Boolean(pay && pay.has_key);
+    document.getElementById('credits-out-switch').classList.toggle('hidden', !canSwitch);
+    document.getElementById('credits-out-add').classList.toggle('hidden', canSwitch);
+    document.getElementById('credits-out-when').textContent = canSwitch
+        ? `They come back${resetPhrase(resetsAt)}. Your own API key can take over until then.`
+        : `They come back${resetPhrase(resetsAt)}. Add your own API key to keep going now.`;
     await appWindow.setIgnoreCursorEvents(false);
     await appWindow.show();
     await appWindow.setFocus();
-    const choice = await pickOption(document.getElementById('credits-out-box'), { k: 'key', escape: 'close' });
-    if (choice === 'key') await invoke('open_settings').catch((e) => console.error('[credits] open_settings failed:', e));
+    const choice = await pickOption(document.getElementById('credits-out-box'),
+        { k: canSwitch ? 'switch' : 'key', escape: 'close' });
+    try {
+        if (choice === 'switch') await invoke('set_pay_with', { payWith: 'key' });
+        else if (choice === 'key') await invoke('open_settings', { tab: 'model' });
+    } catch (e) {
+        console.error('[credits] Failed to act on choice:', e);
+    }
     await dismissOverlay();
 }
 

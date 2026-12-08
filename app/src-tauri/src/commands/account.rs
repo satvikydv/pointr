@@ -396,15 +396,19 @@ pub async fn account_setup_needed(app: AppHandle, state: tauri::State<'_, Accoun
 /// or when the backend can't be reached.
 #[tauri::command]
 pub async fn account_meter(app: AppHandle) -> Option<serde_json::Value> {
-    if crate::commands::settings::has_own_key(&app) || load_account(&app).is_none() {
+    if crate::commands::settings::uses_own_key(&app) || load_account(&app).is_none() {
         return None;
     }
     account_usage(app).await.ok()?.get("credits").cloned()
 }
 
 #[tauri::command]
-pub fn open_settings(app: AppHandle) {
+/// Shows Settings, optionally on a given tab (settings.js showTab).
+pub fn open_settings(app: AppHandle, tab: Option<String>) {
     if let Some(win) = app.get_webview_window("settings") {
+        if let Some(tab) = tab {
+            let _ = win.emit("settings-tab", tab);
+        }
         let _ = win.show();
         let _ = win.set_focus();
     }

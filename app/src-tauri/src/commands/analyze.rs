@@ -102,7 +102,7 @@ pub fn get_conversation_ids(state: State<'_, Mutex<CaptureState>>) -> serde_json
 fn add_llm_fields(app: &AppHandle, payload: &mut serde_json::Value) {
     if let (Some(target), serde_json::Value::Object(fields)) = (
         payload.as_object_mut(),
-        crate::commands::settings::llm_request_fields(app),
+        crate::commands::settings::answer_request_fields(app),
     ) {
         target.extend(fields);
     }
@@ -244,7 +244,7 @@ pub async fn process_crop(
 
     let query_text = query.unwrap_or_else(|| "What is this?".to_string());
     let timestamp = chrono::Utc::now().to_rfc3339();
-    let gemini_api_key = crate::commands::settings::get_gemini_key_for_request(app.clone()).unwrap_or_default();
+    let gemini_api_key = crate::commands::settings::answer_gemini_key(&app);
 
     let mut payload = serde_json::json!({
         "screenshot_base64": image_base64,
@@ -307,7 +307,7 @@ pub async fn process_explain_stream(
     };
 
     let timestamp = chrono::Utc::now().to_rfc3339();
-    let gemini_api_key = crate::commands::settings::get_gemini_key_for_request(app.clone()).unwrap_or_default();
+    let gemini_api_key = crate::commands::settings::answer_gemini_key(&app);
     let mut payload = serde_json::json!({
         "screenshot_base64": image_base64,
         "cursor_position": {
@@ -459,7 +459,7 @@ pub async fn process_direct(
         .filter(|q| !q.trim().is_empty())
         .unwrap_or_else(|| "What is this?".to_string());
     let timestamp = chrono::Utc::now().to_rfc3339();
-    let gemini_api_key = crate::commands::settings::get_gemini_key_for_request(app.clone()).unwrap_or_default();
+    let gemini_api_key = crate::commands::settings::answer_gemini_key(&app);
 
     let mut payload = serde_json::json!({
         "screenshot_base64": image_base64,
