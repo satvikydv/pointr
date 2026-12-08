@@ -30,6 +30,8 @@ pub struct AccountInner {
     access_expires: Option<Instant>,
     /// The app_state of the sign-in this app started, until it completes.
     pending_state: Option<String>,
+    /// Whether the backend offers accounts (its /health), once known.
+    accounts_on: Option<bool>,
 }
 
 #[derive(Default)]
@@ -90,7 +92,7 @@ pub fn parse_auth_link(url: &str) -> Option<(String, String)> {
 
 /// What a non-2xx backend response means, as a string the frontend
 /// recognises (see main.js friendlyError): out of credits, sign-in needed,
-/// own key needed, or the backend's own text.
+/// own key needed, device limit, rate limited, or the backend's own text.
 pub fn backend_error(status: reqwest::StatusCode, body: &str) -> String {
     let detail = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -111,6 +113,8 @@ pub fn backend_error(status: reqwest::StatusCode, body: &str) -> String {
         }
         (401, "sign_in_required") | (401, "invalid_token") => "SIGN_IN_REQUIRED".to_string(),
         (403, "own_key_required") => "OWN_KEY_REQUIRED".to_string(),
+        (403, "device_limit") => "DEVICE_LIMIT".to_string(),
+        (429, "rate_limited") => "RATE_LIMITED".to_string(),
         _ => format!("Backend error: {}", body),
     }
 }
@@ -169,7 +173,7 @@ pub fn handle_deep_link(app: &AppHandle, url: &str) {
             return;
         }
         inner.pending_state = None;
-        match exchange(&code).await {
+        match exchange(&app, &code).await {
             Ok(tokens) => {
                 store_tokens(&app, &mut inner, &tokens);
                 drop(inner);
@@ -182,6 +186,11 @@ pub fn handle_deep_link(app: &AppHandle, url: &str) {
             Err(e) => {
                 eprintln!("[account] sign-in failed: {}", e);
                 let _ = app.emit("account-error", e);
+                // Settings says why; sign-in may have started from the overlay.
+                if let Some(settings) = app.get_webview_window("settings") {
+                    let _ = settings.show();
+                    let _ = settings.set_focus();
+                }
             }
         }
     });
@@ -195,11 +204,55 @@ fn store_tokens(app: &AppHandle, inner: &mut AccountInner, tokens: &TokenRespons
     inner.access_expires = Some(Instant::now() + Duration::from_secs(tokens.expires_in));
 }
 
-async fn exchange(code: &str) -> Result<TokenResponse, String> {
+fn read_machine_guid() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Cryptography"),
+            w!("MachineGuid"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let chars = (size as usize / 2).saturating_sub(1); // drop trailing NUL
+    let guid = String::from_utf16_lossy(&buf[..chars]);
+    (!guid.trim().is_empty()).then_some(guid)
+}
+
+/// Salted SHA-256 of an id, as lowercase hex.
+pub fn hash_device(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("pointr-device-v1:{}", raw).as_bytes())
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// The device id the backend uses to cap free accounts per device: a salted
+/// hash of Windows' MachineGuid, so it survives reinstalling Pointr while the
+/// raw id never leaves the machine. Falls back to the install id.
+fn device_id(app: &AppHandle) -> String {
+    let raw = read_machine_guid()
+        .or_else(|| crate::commands::settings::install_id(app))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    hash_device(&raw)
+}
+
+async fn exchange(app: &AppHandle, code: &str) -> Result<TokenResponse, String> {
     let res = reqwest::Client::new()
         .post(format!("{}/auth/exchange", API_BASE_URL))
         .header("X-Pointr-Client-Key", CLIENT_KEY)
-        .json(&serde_json::json!({ "code": code }))
+        .json(&serde_json::json!({ "code": code, "device": device_id(app) }))
         .send()
         .await
         .map_err(|e| format!("Sign-in request failed: {}", e))?;
@@ -305,6 +358,47 @@ pub async fn account_sign_out(app: AppHandle, state: tauri::State<'_, AccountSta
     Ok(())
 }
 
+async fn accounts_on(state: &AccountState) -> bool {
+    if let Some(known) = state.0.lock().await.accounts_on {
+        return known;
+    }
+    let health = reqwest::Client::new()
+        .get(format!("{}/health", API_BASE_URL))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    let Ok(res) = health else {
+        return false; // unreachable: ask again next time
+    };
+    let on = res
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("accounts").and_then(|a| a.as_bool()))
+        .unwrap_or(false);
+    state.0.lock().await.accounts_on = Some(on);
+    on
+}
+
+/// True when the user can't run anything yet: the backend offers accounts,
+/// no own key is stored for the chosen provider, and nobody is signed in.
+/// The overlay then offers the two ways in (main.js askSetupChoiceIfNeeded).
+#[tauri::command]
+pub async fn account_setup_needed(app: AppHandle, state: tauri::State<'_, AccountState>) -> Result<bool, String> {
+    if crate::commands::settings::has_own_key(&app) || load_account(&app).is_some() {
+        return Ok(false);
+    }
+    Ok(accounts_on(&state).await)
+}
+
+#[tauri::command]
+pub fn open_settings(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 /// The account and today's credits, from /api/me.
 #[tauri::command]
 pub async fn account_usage(app: AppHandle) -> Result<serde_json::Value, String> {
@@ -354,8 +448,20 @@ mod tests {
             backend_error(s(403), r#"{"detail":{"error":"own_key_required","feature":"agent_task"}}"#),
             "OWN_KEY_REQUIRED"
         );
+        assert_eq!(backend_error(s(403), r#"{"detail":{"error":"device_limit"}}"#), "DEVICE_LIMIT");
+        assert_eq!(backend_error(s(429), r#"{"detail":{"error":"rate_limited"}}"#), "RATE_LIMITED");
         assert_eq!(backend_error(s(500), "boom"), "Backend error: boom");
         assert_eq!(backend_error(s(401), r#"{"detail":"Invalid or missing client key"}"#),
             r#"Backend error: {"detail":"Invalid or missing client key"}"#);
+    }
+
+    #[test]
+    fn device_id_is_a_salted_hash() {
+        let h = hash_device("1234-abcd");
+        assert_eq!(h.len(), 64);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(h, hash_device("1234-abcd"));
+        assert_ne!(h, hash_device("1234-abce"));
+        assert!(!h.contains("1234"));
     }
 }

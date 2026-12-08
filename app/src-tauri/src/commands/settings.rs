@@ -812,6 +812,16 @@ pub fn set_telemetry_prompt_shown(app: AppHandle, shown: bool) -> Result<(), Str
     save_settings(&app, &settings)
 }
 
+/// Whether a key is stored for the chosen provider (checked without
+/// decrypting it): requests then run on the user's own key, no account needed.
+pub(crate) fn has_own_key(app: &AppHandle) -> bool {
+    let s = load_settings(app);
+    match normalize_provider(s.llm_provider.as_deref()) {
+        "openai" => s.openai_api_key_encrypted.is_some(),
+        _ => s.gemini_api_key_encrypted.is_some(),
+    }
+}
+
 /// The signed-in Pointr account as stored: (refresh token, email, plan).
 /// None when signed out, or when the token can't be decrypted (another
 /// Windows user, a copied settings file), which reads as signed out.

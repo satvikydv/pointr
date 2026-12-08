@@ -432,6 +432,8 @@ pub fn run() {
             commands::account::account_sign_out,
             commands::account::account_status,
             commands::account::account_usage,
+            commands::account::account_setup_needed,
+            commands::account::open_settings,
             commands::account::account_bearer
         ])
         .setup(|app| {

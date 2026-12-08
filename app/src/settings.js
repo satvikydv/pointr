@@ -740,8 +740,10 @@ document.getElementById('btn-account-signout').addEventListener('click', async (
 });
 
 listen('account-changed', (event) => renderAccount(event.payload));
-listen('account-error', () => {
-    accountHint.textContent = "Sign-in didn't finish. Try again.";
+listen('account-error', (event) => {
+    accountHint.textContent = String(event.payload || '').includes('DEVICE_LIMIT')
+        ? 'This computer already has the most free Pointr accounts it can use. Sign in with one of those, or add your own API key below.'
+        : "Sign-in didn't finish. Try again.";
 });
 
 // Credits change as Pointr is used: refresh whenever Settings is opened.

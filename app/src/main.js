@@ -78,6 +78,9 @@ function friendlyError(message) {
     if (/OWN_KEY_REQUIRED|"own_key_required"/.test(text)) {
         return 'Agent tasks need your own API key for now. Add one in Settings.';
     }
+    if (/RATE_LIMITED|"rate_limited"/.test(text)) {
+        return "That's a lot of requests in one minute. Wait a moment and try again.";
+    }
     return text;
 }
 
@@ -311,6 +314,10 @@ listen('show-overlay-direct', async () => {
     // the very first event a user could generate is already governed by
     // their answer. Returns immediately on every later run.
     await askTelemetryConsentIfNeeded();
+
+    // Nothing can run without an API key or a Pointr account: offer both
+    // instead of a query box whose first answer would be an error.
+    if (!(await askSetupChoiceIfNeeded())) return;
 
     directQueryInput.value = '';
     directQueryBox.classList.remove('hidden');
@@ -1096,6 +1103,63 @@ function trackQueryOutcome(mode, outcome, source = 'typed') {
 /// Enter enables, Escape skips; either answer is remembered so this never
 /// asks twice. Fails closed and silently: if the setting can't be read or
 /// written, telemetry simply stays off.
+/// Shown while no own API key is stored and nobody is signed in, on a
+/// backend that offers accounts (commands/account.rs account_setup_needed).
+/// Resolves true when the query box should open as usual, false when the
+/// overlay was closed because the user went off to sign in or add a key.
+async function askSetupChoiceIfNeeded() {
+    let needed = false;
+    try {
+        needed = await invoke('account_setup_needed');
+    } catch (e) {
+        console.error('[setup] Failed to check setup state:', e);
+    }
+    if (!needed) return true;
+
+    const box = document.getElementById('setup-choice-box');
+    box.classList.remove('hidden');
+    await disableEscapeDismiss();
+
+    const choice = await new Promise((resolve) => {
+        const keys = { g: 'google', h: 'github', k: 'key', escape: 'later' };
+        const finish = (value) => {
+            document.removeEventListener('keydown', onKey);
+            box.removeEventListener('click', onClick);
+            resolve(value);
+        };
+        const onKey = (e) => {
+            const value = keys[e.key.toLowerCase()];
+            if (value) {
+                e.preventDefault();
+                finish(value);
+            }
+        };
+        const onClick = (e) => {
+            const option = e.target.closest('.setup-option');
+            if (option) finish(option.dataset.choice);
+        };
+        document.addEventListener('keydown', onKey);
+        box.addEventListener('click', onClick);
+    });
+
+    box.classList.add('hidden');
+    await enableEscapeDismiss();
+
+    try {
+        if (choice === 'google' || choice === 'github') {
+            await invoke('account_sign_in', { provider: choice });
+        } else if (choice === 'key') {
+            await invoke('open_settings');
+        }
+    } catch (e) {
+        console.error('[setup] Failed to start setup:', e);
+        await showOverlayError(String(e));
+        return false;
+    }
+    await dismissOverlay();
+    return false;
+}
+
 async function askTelemetryConsentIfNeeded() {
     let alreadyAsked = true;
     try {

@@ -176,6 +176,46 @@
         </div>
       </div>
 
+      <!-- Shown when nothing can run yet: no API key stored and not signed
+           in (main.js askSetupChoiceIfNeeded). Comes back each time until
+           one of the two is set up. -->
+      <div id="setup-choice-box" class="action-confirm-box setup-choice hidden">
+        <div class="action-confirm-header">
+          <div class="action-confirm-dot-wrap">
+            <div class="action-confirm-dot"></div>
+            <div class="action-confirm-ring"></div>
+          </div>
+          <div class="action-confirm-eyebrow">Get started</div>
+        </div>
+        <div class="action-confirm-title">How do you want to use Pointr?</div>
+        <div class="action-confirm-subtitle">Pick one. You can change it any time in Settings.</div>
+        <button type="button" class="setup-option" data-choice="google">
+          <span class="action-confirm-key">G</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Sign in with Google</span>
+            <span class="setup-option-detail">Free daily credits, no API key needed</span>
+          </span>
+        </button>
+        <button type="button" class="setup-option" data-choice="github">
+          <span class="action-confirm-key">H</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Sign in with GitHub</span>
+            <span class="setup-option-detail">Same free daily credits</span>
+          </span>
+        </button>
+        <button type="button" class="setup-option" data-choice="key">
+          <span class="action-confirm-key">K</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Use my own API key</span>
+            <span class="setup-option-detail">Gemini or OpenAI, no limits from Pointr</span>
+          </span>
+        </button>
+        <div class="action-confirm-footer">
+          <span class="action-confirm-key">Esc</span>
+          <span class="action-confirm-key-label">not now</span>
+        </div>
+      </div>
+
       <div id="multistep-progress-pill" class="action-running-pill hidden">
         <div class="dot-bounce amber">
           <span></span><span></span><span></span>
