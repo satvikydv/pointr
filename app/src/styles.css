@@ -170,6 +170,17 @@ body, html {
   color: rgba(255, 255, 255, 0.42);
 }
 
+/* Today's credits, after the hint, when requests run on a Pointr account. */
+.credits-meter::before {
+  content: '\00b7';
+  margin: 0 6px;
+  color: rgba(255, 255, 255, 0.42);
+}
+
+.credits-meter.hidden { display: none; }
+.credits-meter.low { color: #f2b84b; }
+.credits-meter.out { color: #ff5470; }
+
 /* ---------- Agent action-confirm prompt ---------- */
 /* Amber (#f2b84b) throughout — distinct from the blue UI chrome used
    everywhere else, since this is the one prompt where something is about to

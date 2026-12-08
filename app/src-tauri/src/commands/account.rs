@@ -391,6 +391,17 @@ pub async fn account_setup_needed(app: AppHandle, state: tauri::State<'_, Accoun
     Ok(accounts_on(&state).await)
 }
 
+/// Today's credits for the overlay's meter, only when requests run on the
+/// account (signed in, no own key for the chosen provider); null otherwise,
+/// or when the backend can't be reached.
+#[tauri::command]
+pub async fn account_meter(app: AppHandle) -> Option<serde_json::Value> {
+    if crate::commands::settings::has_own_key(&app) || load_account(&app).is_none() {
+        return None;
+    }
+    account_usage(app).await.ok()?.get("credits").cloned()
+}
+
 #[tauri::command]
 pub fn open_settings(app: AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {

@@ -64,15 +64,22 @@ function showError(message, onDismissed) {
 /// 402/401/403 into OUT_OF_CREDITS:<reset time>, SIGN_IN_REQUIRED and
 /// OWN_KEY_REQUIRED (commands/account.rs); requests sent from here carry
 /// the backend's JSON instead. Anything else passes through unchanged.
+function outOfCredits(text) {
+    const m = text.match(/OUT_OF_CREDITS:(\S*)/) || text.match(/"out_of_credits".*?"resets_at":\s*"([^"]+)"/);
+    return m ? { resetsAt: m[1] || null } : null;
+}
+
+function needsSignIn(text) {
+    return /SIGN_IN_REQUIRED|"sign_in_required"|"invalid_token"/.test(text);
+}
+
 function friendlyError(message) {
     const text = String(message || '');
-    const credits = text.match(/OUT_OF_CREDITS:(\S*)/) || text.match(/"out_of_credits".*?"resets_at":\s*"([^"]+)"/);
+    const credits = outOfCredits(text);
     if (credits) {
-        const at = credits[1] ? new Date(credits[1]) : null;
-        const when = at && !isNaN(at) ? ` at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ' tomorrow';
-        return `You've used today's free credits. They come back${when}. To keep going now, add your own API key in Settings.`;
+        return `You've used today's free credits. They come back${resetPhrase(credits.resetsAt)}. To keep going now, add your own API key in Settings.`;
     }
-    if (/SIGN_IN_REQUIRED|"sign_in_required"|"invalid_token"/.test(text)) {
+    if (needsSignIn(text)) {
         return 'Sign in to Pointr in Settings, or add your own API key there, to keep going.';
     }
     if (/OWN_KEY_REQUIRED|"own_key_required"/.test(text)) {
@@ -96,6 +103,12 @@ async function showOverlayError(message, onDismissed = () => dismissOverlay()) {
     loadingIndicator.classList.add('hidden');
     voicePill.classList.add('hidden');
     img.style.display = 'none';
+    // Account errors get a box with the way out instead of a toast that
+    // can't be clicked.
+    const text = String(message || '');
+    const credits = outOfCredits(text);
+    if (credits) return showOutOfCredits(credits.resetsAt);
+    if (needsSignIn(text)) return showSetupChoice();
     errorClose.classList.add('hidden');
     await appWindow.setIgnoreCursorEvents(true);
     await appWindow.show();
@@ -321,6 +334,7 @@ listen('show-overlay-direct', async () => {
 
     directQueryInput.value = '';
     directQueryBox.classList.remove('hidden');
+    updateCreditsMeter();
     btnHistory.classList.remove('hidden');
     directQueryInput.focus();
 });
@@ -1099,29 +1113,13 @@ function trackQueryOutcome(mode, outcome, source = 'typed') {
     }
 }
 
-/// One-time opt-in prompt, shown before the first query box ever appears.
-/// Enter enables, Escape skips; either answer is remembered so this never
-/// asks twice. Fails closed and silently: if the setting can't be read or
-/// written, telemetry simply stays off.
-/// Shown while no own API key is stored and nobody is signed in, on a
-/// backend that offers accounts (commands/account.rs account_setup_needed).
-/// Resolves true when the query box should open as usual, false when the
-/// overlay was closed because the user went off to sign in or add a key.
-async function askSetupChoiceIfNeeded() {
-    let needed = false;
-    try {
-        needed = await invoke('account_setup_needed');
-    } catch (e) {
-        console.error('[setup] Failed to check setup state:', e);
-    }
-    if (!needed) return true;
-
-    const box = document.getElementById('setup-choice-box');
+/// Waits for one of a box's options: its key, or a click on a .setup-option
+/// with that data-choice. The box stays up until then; Escape is taken over
+/// from the global shortcut meanwhile, same as every other keypress gate.
+async function pickOption(box, keys) {
     box.classList.remove('hidden');
     await disableEscapeDismiss();
-
     const choice = await new Promise((resolve) => {
-        const keys = { g: 'google', k: 'key', escape: 'later' };
         const finish = (value) => {
             document.removeEventListener('keydown', onKey);
             box.removeEventListener('click', onClick);
@@ -1141,25 +1139,88 @@ async function askSetupChoiceIfNeeded() {
         document.addEventListener('keydown', onKey);
         box.addEventListener('click', onClick);
     });
-
     box.classList.add('hidden');
     await enableEscapeDismiss();
+    return choice;
+}
 
+/// The two ways in: sign in with Google, or add an own key in Settings.
+/// Always ends with the overlay closed.
+async function showSetupChoice() {
+    const appWindow = Window.getCurrent();
+    await appWindow.setIgnoreCursorEvents(false);
+    await appWindow.show();
+    await appWindow.setFocus();
+    const choice = await pickOption(document.getElementById('setup-choice-box'),
+        { g: 'google', k: 'key', escape: 'later' });
     try {
-        if (choice === 'google') {
-            await invoke('account_sign_in', { provider: choice });
-        } else if (choice === 'key') {
-            await invoke('open_settings');
-        }
+        if (choice === 'google') await invoke('account_sign_in', { provider: 'google' });
+        else if (choice === 'key') await invoke('open_settings');
     } catch (e) {
         console.error('[setup] Failed to start setup:', e);
-        await showOverlayError(String(e));
-        return false;
     }
     await dismissOverlay();
+}
+
+/// Shown while no own API key is stored and nobody is signed in, on a
+/// backend that offers accounts (commands/account.rs account_setup_needed).
+/// Resolves true when the query box should open as usual, false when the
+/// choice was shown instead.
+async function askSetupChoiceIfNeeded() {
+    let needed = false;
+    try {
+        needed = await invoke('account_setup_needed');
+    } catch (e) {
+        console.error('[setup] Failed to check setup state:', e);
+    }
+    if (!needed) return true;
+    await showSetupChoice();
     return false;
 }
 
+/// Out of today's credits: says when they come back and offers the own-key
+/// route, which works right away. Always ends with the overlay closed.
+async function showOutOfCredits(resetsAt) {
+    const appWindow = Window.getCurrent();
+    document.getElementById('credits-out-when').textContent =
+        `They come back${resetPhrase(resetsAt)}. Add your own API key to keep going now.`;
+    await appWindow.setIgnoreCursorEvents(false);
+    await appWindow.show();
+    await appWindow.setFocus();
+    const choice = await pickOption(document.getElementById('credits-out-box'), { k: 'key', escape: 'close' });
+    if (choice === 'key') await invoke('open_settings').catch((e) => console.error('[credits] open_settings failed:', e));
+    await dismissOverlay();
+}
+
+/// " at 05:30", or " tomorrow" when the time is unknown.
+function resetPhrase(iso) {
+    const at = iso ? new Date(iso) : null;
+    return at && !isNaN(at) ? ` at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ' tomorrow';
+}
+
+/// Today's credits after the query box's hint, when requests run on a
+/// Pointr account; hidden otherwise. Amber from 80% used, red at none left.
+/// Filled in after the box opens, so a slow backend never delays it.
+async function updateCreditsMeter() {
+    const meter = document.getElementById('credits-meter');
+    const credits = await invoke('account_meter').catch(() => null);
+    if (!credits) {
+        meter.classList.add('hidden');
+        return;
+    }
+    const { remaining, allowance, resets_at: resetsAt } = credits;
+    meter.textContent = remaining > 0
+        ? `${remaining} of ${allowance} credits left today`
+        : `Out of credits until${resetPhrase(resetsAt).replace(' at', '')}`;
+    meter.classList.toggle('out', remaining <= 0);
+    meter.classList.toggle('low', remaining > 0 && remaining <= allowance * 0.2);
+    meter.classList.remove('hidden');
+}
+
+/// One-time opt-in prompt, shown before the first query box ever appears.
+/// Enter enables, Escape skips; either answer is remembered so this never
+/// asks twice. Fails closed and silently: if the setting can't be read or
+/// written, telemetry simply stays off.
 async function askTelemetryConsentIfNeeded() {
     let alreadyAsked = true;
     try {
