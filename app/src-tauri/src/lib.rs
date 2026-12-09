@@ -14,6 +14,10 @@ pub struct CaptureState {
     pub active_window_title: String,
     pub app_name: String,
     pub session_id: String,
+    /// Conversation thread: unlike session_id (one per foreground app) it
+    /// follows the user across apps, so a follow-up or an agent task can
+    /// refer back to a question asked in another window. See SessionState.
+    pub thread_id: String,
     pub session_duration_secs: f64,
     /// HWND of the window that was foreground at capture time — restored
     /// before an agent action types into "the focused field", since by
@@ -32,6 +36,10 @@ struct AppSession {
 }
 
 const SESSION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// A conversation thread ends after this long without a capture. Shorter
+/// than the per-app session timeout (and the backend's own expiry) because
+/// a follow-up is only meaningful soon after what it follows.
+const THREAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// Safety cap on distinct apps tracked at once — realistically dozens at
 /// most in a single run, but bounds memory if something churns through many.
 const MAX_TRACKED_APPS: usize = 50;
@@ -45,13 +53,29 @@ const MAX_TRACKED_APPS: usize = 50;
 /// a cold start (see session_memory.py).
 struct SessionState {
     sessions: std::collections::HashMap<String, AppSession>,
+    /// (thread id, when it was last used)
+    thread: Option<(String, std::time::Instant)>,
 }
 
 impl SessionState {
     fn new() -> Self {
         Self {
             sessions: std::collections::HashMap::new(),
+            thread: None,
         }
+    }
+
+    /// The current conversation thread id, starting a new one if the last
+    /// capture was more than THREAD_IDLE_TIMEOUT ago. Called on every capture.
+    fn thread(&mut self) -> String {
+        let now = std::time::Instant::now();
+        let live = matches!(&self.thread, Some((_, last)) if now.duration_since(*last) <= THREAD_IDLE_TIMEOUT);
+        if !live {
+            self.thread = Some((uuid::Uuid::new_v4().to_string(), now));
+        }
+        let entry = self.thread.as_mut().unwrap();
+        entry.1 = now;
+        entry.0.clone()
     }
 
     /// Returns (session_id, seconds since this app's session started).
@@ -120,6 +144,7 @@ fn trigger_capture(
         .map_err(|e| format!("Failed to encode capture: {}", e))?;
     let ctx = capture::context::get_foreground_app_context();
     let (session_id, session_duration_secs) = session.lock().unwrap().resolve(&ctx.app_name);
+    let thread_id = session.lock().unwrap().thread();
 
     {
         let mut state_lock = state.lock().unwrap();
@@ -129,6 +154,7 @@ fn trigger_capture(
         state_lock.active_window_title = ctx.describe();
         state_lock.app_name = ctx.app_name;
         state_lock.session_id = session_id;
+        state_lock.thread_id = thread_id;
         state_lock.session_duration_secs = session_duration_secs;
         state_lock.target_hwnd = ctx.hwnd;
     }
@@ -169,6 +195,7 @@ fn trigger_capture_direct(
     // itself instead of whatever the user was actually looking at.
     let ctx = capture::context::get_foreground_app_context();
     let (session_id, session_duration_secs) = session.lock().unwrap().resolve(&ctx.app_name);
+    let thread_id = session.lock().unwrap().thread();
 
     let cursor_px_x = (cursor_norm.0 * monitor.width_px as f32) as i64;
     let cursor_px_y = (cursor_norm.1 * monitor.height_px as f32) as i64;
@@ -189,6 +216,7 @@ fn trigger_capture_direct(
         state_lock.active_window_title = ctx.describe();
         state_lock.app_name = ctx.app_name;
         state_lock.session_id = session_id;
+        state_lock.thread_id = thread_id;
         state_lock.session_duration_secs = session_duration_secs;
         state_lock.target_hwnd = ctx.hwnd;
     }
@@ -240,6 +268,43 @@ fn enable_escape_dismiss(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("Failed to register Escape: {}", e))
 }
 
+fn space_shortcut() -> tauri_plugin_global_shortcut::Shortcut {
+    use tauri_plugin_global_shortcut::{Code, Shortcut};
+    Shortcut::new(None, Code::Space)
+}
+
+fn enter_shortcut() -> tauri_plugin_global_shortcut::Shortcut {
+    use tauri_plugin_global_shortcut::{Code, Shortcut};
+    Shortcut::new(None, Code::Enter)
+}
+
+/// Space and Enter while a paused explanation is waiting to be resumed. Same
+/// mechanism as Escape above and for the same reason (the overlay is
+/// click-through and never takes focus; switching a transparent window to
+/// interactive and focusing it while it is already showing turned the whole
+/// overlay white). Registered only while the resume prompt is up, so they
+/// aren't swallowed from other apps the rest of the time.
+#[tauri::command]
+fn enable_resume_keys(app: tauri::AppHandle) -> Result<(), String> {
+    let keys = app.global_shortcut();
+    keys.register(space_shortcut())
+        .map_err(|e| format!("Failed to register Space: {}", e))?;
+    if let Err(e) = keys.register(enter_shortcut()) {
+        let _ = keys.unregister(space_shortcut());
+        return Err(format!("Failed to register Enter: {}", e));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn disable_resume_keys(app: tauri::AppHandle) -> Result<(), String> {
+    let keys = app.global_shortcut();
+    // Each is attempted regardless of the other; not being registered is fine.
+    let _ = keys.unregister(space_shortcut());
+    let _ = keys.unregister(enter_shortcut());
+    Ok(())
+}
+
 #[tauri::command]
 fn disable_escape_dismiss(app: tauri::AppHandle) -> Result<(), String> {
     app.global_shortcut()
@@ -270,6 +335,12 @@ pub fn run() {
     set_dpi_awareness();
 
     tauri::Builder::default()
+        // Must be the first plugin: a second launch (e.g. Windows opening a
+        // pointr:// sign-in link) hands its arguments to the running app and
+        // exits; with the deep-link feature those links reach on_open_url.
+        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
+        .plugin(tauri_plugin_deep_link::init())
+        .manage(commands::account::AccountState::default())
         .manage(Mutex::new(CaptureState {
             image_bytes: Vec::new(),
             monitor: None,
@@ -277,6 +348,7 @@ pub fn run() {
             active_window_title: String::new(),
             app_name: String::new(),
             session_id: String::new(),
+            thread_id: String::new(),
             session_duration_secs: 0.0,
             target_hwnd: 0,
         }))
@@ -289,9 +361,10 @@ pub fn run() {
             trigger_capture,
             commands::analyze::process_crop,
             commands::analyze::process_direct,
-            commands::analyze::process_explain,
+            commands::analyze::process_explain_stream,
             commands::analyze::get_current_screenshot_base64,
             commands::analyze::get_active_window_title,
+            commands::analyze::get_conversation_ids,
             commands::analyze::capture_fresh_screenshot,
             commands::clipboard::read_clipboard,
             commands::clipboard::write_clipboard,
@@ -352,15 +425,44 @@ pub fn run() {
             voice::set_voice_enabled,
             voice::set_stt_engine,
             enable_escape_dismiss,
-            disable_escape_dismiss
+            disable_escape_dismiss,
+            enable_resume_keys,
+            disable_resume_keys,
+            commands::account::account_sign_in,
+            commands::account::account_sign_out,
+            commands::account::account_status,
+            commands::account::account_usage,
+            commands::account::account_setup_needed,
+            commands::account::open_settings,
+            commands::account::account_meter,
+            commands::settings::get_pay_with,
+            commands::settings::set_pay_with,
+            commands::account::account_bearer
         ])
         .setup(|app| {
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                // Installed builds get the scheme from the installer; this
+                // also points it at a dev build, so sign-in works there too.
+                #[cfg(windows)]
+                if let Err(e) = app.deep_link().register_all() {
+                    eprintln!("[account] couldn't register pointr:// links: {}", e);
+                }
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        commands::account::handle_deep_link(&handle, url.as_str());
+                    }
+                });
+            }
             use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
             // Primary: single press, immediate capture + analyze, no region select.
             let primary = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
             // Secondary: manual drag-to-crop flow, demoted behind an extra modifier.
             let region_select = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::Space);
             let escape = escape_shortcut();
+            let space = space_shortcut();
+            let enter = enter_shortcut();
 
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()
@@ -389,6 +491,10 @@ pub fn run() {
                             // enable_escape_dismiss) — just tell the frontend
                             // to run its existing dismiss path.
                             let _ = _app.emit("dismiss-overlay", ());
+                        } else if shortcut == &space || shortcut == &enter {
+                            // Only registered while a paused explanation is
+                            // waiting to be resumed (enable_resume_keys).
+                            let _ = _app.emit("explain-resume-key", ());
                         }
                     })
                     .build(),

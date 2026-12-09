@@ -16,6 +16,14 @@
            main.js); point reuses the plain .pointer-marker div below. -->
       <svg id="storyboard-svg"></svg>
 
+      <!-- "explain:" whiteboard mode: a blank board drawn on step by step
+           when nothing on screen relates to the topic (whiteboard.js). -->
+      <div id="whiteboard-backdrop" class="wb-backdrop hidden"></div>
+      <div id="whiteboard" class="whiteboard hidden">
+        <div id="whiteboard-title" class="wb-title"></div>
+        <svg id="whiteboard-svg" viewBox="0 0 1000 600" preserveAspectRatio="xMidYMid meet"></svg>
+      </div>
+
       <div id="storyboard-hint" class="storyboard-hint hidden">
         <span>Esc to stop</span>
       </div>
@@ -60,7 +68,7 @@
 
       <div id="direct-query-box" class="direct-query-box hidden">
         <input id="direct-query-input" class="query-input direct-query-input" type="text" placeholder="What do you want to know? (or &quot;agent: &lt;task&gt;&quot;, &quot;explain: &lt;topic&gt;&quot;)" autocomplete="off" />
-        <div class="query-hint">Enter to send &middot; Esc to cancel</div>
+        <div class="query-hint">Enter to send &middot; Esc to cancel<span id="credits-meter" class="credits-meter hidden"></span></div>
         <button id="btn-history" class="btn-history" title="Agent history">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.3"></circle><path d="M8 4.6V8L10.2 9.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path></svg>
         </button>
@@ -165,6 +173,71 @@
           <span class="action-confirm-dot-sep"></span>
           <span class="action-confirm-key">Esc</span>
           <span class="action-confirm-key-label">to skip</span>
+        </div>
+      </div>
+
+      <!-- Shown when nothing can run yet: no API key stored and not signed
+           in (main.js askSetupChoiceIfNeeded). Comes back each time until
+           one of the two is set up. -->
+      <div id="setup-choice-box" class="action-confirm-box setup-choice hidden">
+        <div class="action-confirm-header">
+          <div class="action-confirm-dot-wrap">
+            <div class="action-confirm-dot"></div>
+            <div class="action-confirm-ring"></div>
+          </div>
+          <div class="action-confirm-eyebrow">Get started</div>
+        </div>
+        <div class="action-confirm-title">How do you want to use Pointr?</div>
+        <div class="action-confirm-subtitle">Pick one. You can change it any time in Settings.</div>
+        <button type="button" class="setup-option" data-choice="google">
+          <span class="action-confirm-key">G</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Sign in with Google</span>
+            <span class="setup-option-detail">Free daily credits, no API key needed</span>
+          </span>
+        </button>
+        <button type="button" class="setup-option" data-choice="key">
+          <span class="action-confirm-key">K</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Use my own API key</span>
+            <span class="setup-option-detail">Gemini or OpenAI, no limits from Pointr</span>
+          </span>
+        </button>
+        <div class="action-confirm-footer">
+          <span class="action-confirm-key">Esc</span>
+          <span class="action-confirm-key-label">not now</span>
+        </div>
+      </div>
+
+      <!-- Out of today's credits (main.js showOutOfCredits): interactive,
+           unlike the error toast, so the way out is one key away. -->
+      <div id="credits-out-box" class="action-confirm-box setup-choice hidden">
+        <div class="action-confirm-header">
+          <div class="action-confirm-dot-wrap">
+            <div class="action-confirm-dot"></div>
+            <div class="action-confirm-ring"></div>
+          </div>
+          <div class="action-confirm-eyebrow">Free credits used up</div>
+        </div>
+        <div class="action-confirm-title">You've used today's free credits</div>
+        <div id="credits-out-when" class="action-confirm-subtitle"></div>
+        <button type="button" id="credits-out-switch" class="setup-option hidden" data-choice="switch">
+          <span class="action-confirm-key">K</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Switch to my API key</span>
+            <span class="setup-option-detail">Your key is already saved. Ask again and it runs on your key.</span>
+          </span>
+        </button>
+        <button type="button" id="credits-out-add" class="setup-option" data-choice="key">
+          <span class="action-confirm-key">K</span>
+          <span class="setup-option-text">
+            <span class="setup-option-title">Use my own API key</span>
+            <span class="setup-option-detail">Keep going now, with no limits from Pointr</span>
+          </span>
+        </button>
+        <div class="action-confirm-footer">
+          <span class="action-confirm-key">Esc</span>
+          <span class="action-confirm-key-label">close</span>
         </div>
       </div>
 

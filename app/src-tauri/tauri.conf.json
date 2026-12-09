@@ -38,7 +38,7 @@
         "title": "Pointr Settings",
         "label": "settings",
         "url": "settings.html",
-        "width": 420,
+        "width": 640,
         "height": 640,
         "resizable": false,
         "visible": false,
@@ -63,6 +63,13 @@
     ],
     "security": {
       "csp": null
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["pointr"]
+      }
     }
   },
   "bundle": {

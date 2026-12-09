@@ -170,6 +170,17 @@ body, html {
   color: rgba(255, 255, 255, 0.42);
 }
 
+/* Today's credits, after the hint, when requests run on a Pointr account. */
+.credits-meter::before {
+  content: '\00b7';
+  margin: 0 6px;
+  color: rgba(255, 255, 255, 0.42);
+}
+
+.credits-meter.hidden { display: none; }
+.credits-meter.low { color: #f2b84b; }
+.credits-meter.out { color: #ff5470; }
+
 /* ---------- Agent action-confirm prompt ---------- */
 /* Amber (#f2b84b) throughout — distinct from the blue UI chrome used
    everywhere else, since this is the one prompt where something is about to
@@ -281,6 +292,61 @@ body, html {
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.25);
   margin: 0 2px;
+}
+
+/* First-run choice: the same box in the accent blue, since nothing is about
+   to happen on the desktop. */
+.action-confirm-box.setup-choice {
+  background: rgba(22, 24, 29, 0.78);
+  border-color: rgba(91, 140, 255, 0.4);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5), 0 0 32px rgba(91, 140, 255, 0.16), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+}
+
+.setup-choice .action-confirm-dot { background: #5B8CFF; }
+.setup-choice .action-confirm-ring { border-color: #5B8CFF; }
+.setup-choice .action-confirm-eyebrow { color: #5B8CFF; }
+
+.setup-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.setup-option.hidden { display: none; }
+
+.setup-option:hover,
+.setup-option:focus-visible {
+  background: rgba(91, 140, 255, 0.14);
+  border-color: rgba(91, 140, 255, 0.5);
+  outline: none;
+}
+
+.setup-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.setup-option-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.setup-option-detail {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.5);
 }
 
 .action-running-pill {
@@ -710,13 +776,10 @@ body, html {
 }
 
 /* ---------- "explain:" storyboard mode ---------- */
-/* Point reuses .pointer-marker's #ff5470 (defined above). Box/line use
-   #5B8CFF (the UI-chrome accent) instead — per the design, point is treated
-   as "urgent/reference" red, box/line as "here's the relevant area" blue.
-   Box/line themselves are built as plain SVG elements with inline
-   presentation attributes in main.js (perimeter/path-length dash-offset
-   draw-on animation needs exact geometry only JS has), so there's no
-   dedicated CSS class for their fill/stroke — just the shared overlay below. */
+/* Shapes, spotlight, trail and ghost cursor are SVG built by
+   storyboard-stage.js; their geometry is animated from JS, everything else
+   is styled here. Point is the "reference" red #ff5470 (same as the answer
+   marker), box and line the accent blue #5B8CFF. */
 
 #storyboard-svg {
   position: absolute;
@@ -726,6 +789,236 @@ body, html {
   height: 100%;
   pointer-events: none;
   z-index: 1000;
+  overflow: visible;
+}
+
+/* Spotlight: the whole screen dims except a feathered hole at the target. */
+.sb-dim {
+  fill: rgb(6, 8, 14);
+  opacity: 0;
+  transition: opacity 0.45s ease;
+}
+
+.sb-dim.on {
+  opacity: 0.4;
+}
+
+#sb-current .sb-box,
+#sb-current .sb-line {
+  filter: drop-shadow(0 0 6px rgba(91, 140, 255, 0.65));
+}
+
+#sb-current .sb-point {
+  filter: drop-shadow(0 0 6px rgba(255, 84, 112, 0.7));
+}
+
+.sb-point-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pointr-pulse-ring 1.6s ease-out infinite;
+}
+
+/* Earlier steps: faded while the walkthrough plays, brought back up once it
+   has finished so the screen reads as a numbered summary. */
+.sb-trail-item {
+  opacity: 0.3;
+  transition: opacity 0.6s ease;
+}
+
+#sb-trail.final .sb-trail-item {
+  opacity: 0.9;
+}
+
+.sb-trail-item .sb-point-ring {
+  animation: none;
+  opacity: 0;
+}
+
+.sb-badge circle {
+  stroke: rgba(255, 255, 255, 0.9);
+  stroke-width: 1.5;
+}
+
+.sb-badge text {
+  fill: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+}
+
+/* Ghost cursor that travels from target to target. */
+.sb-cursor {
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.sb-cursor.on {
+  opacity: 1;
+}
+
+.sb-cursor.on.resting {
+  opacity: 0.55;
+}
+
+.sb-cursor-arrow {
+  fill: #fff;
+  stroke: #14161b;
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.45));
+}
+
+.sb-cursor-halo {
+  fill: rgba(91, 140, 255, 0.28);
+  stroke: rgba(91, 140, 255, 0.55);
+  stroke-width: 1;
+}
+
+.sb-ripple {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sb-point-ring,
+  .pointer-marker::after {
+    animation: none;
+  }
+  .sb-dim,
+  .sb-cursor,
+  .sb-trail-item {
+    transition: none;
+  }
+}
+
+/* ---------- "explain:" whiteboard mode ---------- */
+/* A dark board over the dimmed screen. It sits between the top hint pill and
+   the caption bar: 84px from the top, and its height (title strip plus a
+   1000x600 canvas) leaves ~180px at the bottom for the caption. */
+
+.wb-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(6, 8, 14, 0.55);
+  z-index: 999;
+  pointer-events: none;
+  animation: wb-backdrop-in 0.4s ease;
+}
+
+.wb-backdrop.hidden,
+.whiteboard.hidden {
+  display: none;
+}
+
+@keyframes wb-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.whiteboard {
+  --wb-width: min(88vw, calc((100vh - 84px - 180px - 38px) * 5 / 3));
+  position: absolute;
+  left: 50%;
+  top: 84px;
+  transform: translateX(-50%);
+  width: var(--wb-width);
+  /* How much of the screen shows through the board, and how blurred it is:
+     enough to keep the screen as context, blurred so it never competes
+     with the diagram. */
+  --wb-alpha: 0.7;
+  --wb-blur: 10px;
+  background:
+    radial-gradient(120% 90% at 30% 0%, rgba(91, 140, 255, 0.07), transparent 60%),
+    rgba(18, 21, 28, var(--wb-alpha));
+  backdrop-filter: blur(var(--wb-blur));
+  -webkit-backdrop-filter: blur(var(--wb-blur));
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 18px;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  z-index: 1000;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.whiteboard.enter {
+  animation: wb-in 0.5s cubic-bezier(0.2, 0.9, 0.3, 1.15);
+}
+
+@keyframes wb-in {
+  from { opacity: 0; transform: translate(-50%, 14px) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+.wb-title {
+  height: 38px;
+  padding: 0 22px;
+  display: flex;
+  align-items: flex-end;
+  font-family: 'Ink Free', 'Segoe Print', 'Comic Sans MS', cursive;
+  font-size: 17px;
+  color: rgba(255, 255, 255, 0.5);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#whiteboard-svg {
+  display: block;
+  width: 100%;
+  aspect-ratio: 5 / 3;
+}
+
+.wb-text {
+  font-family: 'Ink Free', 'Segoe Print', 'Comic Sans MS', cursive;
+  /* A halo in the board's own colour, so a label stays readable where it
+     crosses a line or an arrow. */
+  paint-order: stroke;
+  stroke: #12151c;
+  stroke-width: 6px;
+  stroke-linejoin: round;
+}
+
+/* Drawings from earlier steps step back so the current one leads; at the end
+   the whole diagram comes back up. */
+.wb-old {
+  opacity: 0.42;
+  transition: opacity 0.6s ease;
+}
+
+.wb-old.final {
+  opacity: 1;
+}
+
+.wb-pen {
+  fill: #fff;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.wb-pen.on {
+  opacity: 0.95;
+}
+
+.wb-highlight {
+  animation: wb-highlight-pulse 1.4s ease-in-out 0.6s 2;
+}
+
+@keyframes wb-highlight-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .whiteboard.enter,
+  .wb-backdrop,
+  .wb-highlight {
+    animation: none;
+  }
+  .wb-old,
+  .wb-pen {
+    transition: none;
+  }
 }
 
 .storyboard-hint {
@@ -771,6 +1064,11 @@ body, html {
   pointer-events: none;
 }
 
+.storyboard-bar.at-top {
+  bottom: auto;
+  top: 92px;
+}
+
 .storyboard-bar.hidden {
   display: none;
 }
@@ -789,16 +1087,47 @@ body, html {
   transition: width 0.25s ease, background 0.25s ease;
 }
 
+.storyboard-progress-dot.done {
+  background: rgba(91, 140, 255, 0.5);
+}
+
 .storyboard-progress-dot.active {
   width: 16px;
   background: #5B8CFF;
+  box-shadow: 0 0 8px rgba(91, 140, 255, 0.7);
+  animation: storyboard-dot-arrive 0.35s ease-out;
+}
+
+@keyframes storyboard-dot-arrive {
+  from { transform: scaleX(0.4); }
+  to { transform: scaleX(1); }
 }
 
 .storyboard-caption {
   font-size: 14px;
   line-height: 1.55;
   color: rgba(255, 255, 255, 0.92);
-  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.storyboard-word {
+  display: inline-block;
+  opacity: 0;
+  animation: storyboard-word-in 0.32s ease-out forwards;
+}
+
+@keyframes storyboard-word-in {
+  from { opacity: 0; transform: translateY(5px); filter: blur(2px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .storyboard-word {
+    animation: none;
+    opacity: 1;
+  }
+  .storyboard-progress-dot.active {
+    animation: none;
+  }
 }
 
 /* ---------- Region-select toolbar ---------- */

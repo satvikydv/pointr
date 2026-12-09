@@ -139,9 +139,9 @@ pub async fn post_with_staged_screenshot(
         // Empty string, not null: the backend field is a plain str.
         let inline = std::mem::replace(&mut payload["screenshot_base64"], serde_json::Value::String(String::new()));
         payload["screenshot_ref"] = serde_json::Value::String(reference);
-        let res = client
-            .post(url)
-            .header("X-Pointr-Client-Key", CLIENT_KEY)
+        let request = client.post(url).header("X-Pointr-Client-Key", CLIENT_KEY);
+        let res = crate::commands::account::with_bearer(app, request)
+            .await
             .json(&payload)
             .send()
             .await
@@ -152,9 +152,9 @@ pub async fn post_with_staged_screenshot(
         payload["screenshot_base64"] = inline;
         payload["screenshot_ref"] = serde_json::Value::String(String::new());
     }
-    client
-        .post(url)
-        .header("X-Pointr-Client-Key", CLIENT_KEY)
+    let request = client.post(url).header("X-Pointr-Client-Key", CLIENT_KEY);
+    crate::commands::account::with_bearer(app, request)
+        .await
         .json(&payload)
         .send()
         .await

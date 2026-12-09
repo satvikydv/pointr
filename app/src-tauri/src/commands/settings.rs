@@ -81,6 +81,22 @@ struct PersistedSettings {
     /// be grouped, and clearing settings.json resets it entirely.
     #[serde(default)]
     install_id: Option<String>,
+    /// Pointr account (hosted plans): the refresh token, DPAPI-encrypted like
+    /// the API keys, plus the email and plan shown in Settings. The short-lived
+    /// access token is never written to disk (commands/account.rs keeps it in
+    /// memory).
+    #[serde(default)]
+    account_refresh_encrypted: Option<String>,
+    #[serde(default)]
+    account_email: Option<String>,
+    #[serde(default)]
+    account_plan: Option<String>,
+    /// What questions and explanations are paid with when both are set up:
+    /// "key" (the own API key, the default) or "credits" (the Pointr
+    /// account; the key stays stored but isn't sent). Agent tasks always use
+    /// the own key.
+    #[serde(default)]
+    pay_with: Option<String>,
 }
 
 fn default_speech_enabled() -> bool {
@@ -114,6 +130,10 @@ impl Default for PersistedSettings {
             telemetry_enabled: false,
             telemetry_prompt_shown: false,
             install_id: None,
+            account_refresh_encrypted: None,
+            account_email: None,
+            account_plan: None,
+            pay_with: None,
         }
     }
 }
@@ -797,4 +817,102 @@ pub fn set_telemetry_prompt_shown(app: AppHandle, shown: bool) -> Result<(), Str
     let mut settings = load_settings(&app);
     settings.telemetry_prompt_shown = shown;
     save_settings(&app, &settings)
+}
+
+/// Whether a key is stored for the chosen provider (checked without
+/// decrypting it): requests then run on the user's own key, no account needed.
+pub(crate) fn has_own_key(app: &AppHandle) -> bool {
+    let s = load_settings(app);
+    match normalize_provider(s.llm_provider.as_deref()) {
+        "openai" => s.openai_api_key_encrypted.is_some(),
+        _ => s.gemini_api_key_encrypted.is_some(),
+    }
+}
+
+/// True when questions and explanations should run on the Pointr account
+/// even though an own key may be stored: chosen in Settings, and signed in.
+pub(crate) fn pays_with_credits(app: &AppHandle) -> bool {
+    let s = load_settings(app);
+    s.pay_with.as_deref() == Some("credits") && s.account_refresh_encrypted.is_some()
+}
+
+/// Whether questions and explanations go out with the user's own key.
+pub(crate) fn uses_own_key(app: &AppHandle) -> bool {
+    has_own_key(app) && !pays_with_credits(app)
+}
+
+/// The Gemini key for a question or explanation: empty when paying with
+/// credits, so the backend runs it on the account.
+pub(crate) fn answer_gemini_key(app: &AppHandle) -> String {
+    if pays_with_credits(app) {
+        return String::new();
+    }
+    get_gemini_key_for_request(app.clone()).unwrap_or_default()
+}
+
+/// llm_request_fields for a question or explanation: the OpenAI key is left
+/// out when paying with credits.
+pub(crate) fn answer_request_fields(app: &AppHandle) -> serde_json::Value {
+    let mut fields = llm_request_fields(app);
+    if pays_with_credits(app) {
+        fields["openai_api_key"] = serde_json::Value::String(String::new());
+    }
+    fields
+}
+
+#[derive(Serialize)]
+pub struct PayWith {
+    pay_with: String,
+    has_key: bool,
+    signed_in: bool,
+}
+
+#[tauri::command]
+pub fn get_pay_with(app: AppHandle) -> PayWith {
+    let s = load_settings(&app);
+    PayWith {
+        pay_with: if s.pay_with.as_deref() == Some("credits") { "credits" } else { "key" }.to_string(),
+        has_key: has_own_key(&app),
+        signed_in: s.account_refresh_encrypted.is_some(),
+    }
+}
+
+#[tauri::command]
+pub fn set_pay_with(app: AppHandle, pay_with: String) -> Result<(), String> {
+    if pay_with != "key" && pay_with != "credits" {
+        return Err("Unknown payment choice".into());
+    }
+    let mut s = load_settings(&app);
+    s.pay_with = Some(pay_with);
+    save_settings(&app, &s)
+}
+
+/// The signed-in Pointr account as stored: (refresh token, email, plan).
+/// None when signed out, or when the token can't be decrypted (another
+/// Windows user, a copied settings file), which reads as signed out.
+pub(crate) fn load_account(app: &AppHandle) -> Option<(String, Option<String>, String)> {
+    let settings = load_settings(app);
+    let enc = settings.account_refresh_encrypted?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(enc).ok()?;
+    let refresh = String::from_utf8(dpapi_unprotect(&bytes).ok()?).ok()?;
+    Some((refresh, settings.account_email, settings.account_plan.unwrap_or_else(|| "free".into())))
+}
+
+/// Stores the account after sign-in or a token refresh; None signs out.
+pub(crate) fn save_account(app: &AppHandle, account: Option<(&str, Option<&str>, &str)>) -> Result<(), String> {
+    let mut settings = load_settings(app);
+    match account {
+        Some((refresh, email, plan)) => {
+            let enc = dpapi_protect(refresh.as_bytes())?;
+            settings.account_refresh_encrypted = Some(base64::engine::general_purpose::STANDARD.encode(enc));
+            settings.account_email = email.map(str::to_string);
+            settings.account_plan = Some(plan.to_string());
+        }
+        None => {
+            settings.account_refresh_encrypted = None;
+            settings.account_email = None;
+            settings.account_plan = None;
+        }
+    }
+    save_settings(app, &settings)
 }

@@ -14,12 +14,19 @@ at a third party for a month would contradict the privacy page.
 """
 import base64
 
-from openai import APIStatusError, AsyncOpenAI, OpenAI
+from openai import APIStatusError, AsyncOpenAI, BadRequestError, OpenAI
+
+from app.services import usage
 
 # Error strings deliberately mirror GeminiService's ("Error communicating
 # with <provider>: <status> ...") so the client's disguised-error detection
 # and the upstream_status telemetry property work for both providers.
 _NO_KEY = "OpenAI API key not configured."
+
+# Lowest reasoning efforts first, for fast streams. _FAST_EFFORT remembers
+# per model which one it accepted (None = no reasoning setting at all).
+_EFFORTS = ("none", "minimal", "low")
+_FAST_EFFORT: dict[str, str | None] = {}
 
 
 def _error_text(e: Exception) -> str:
@@ -59,6 +66,7 @@ class OpenAIService:
             response = await self.async_client.responses.create(
                 model=self.model, input=_user_input(prompt, image_bytes), store=False, **kwargs,
             )
+            usage.record(usage.from_openai(self.model, getattr(response, "usage", None)))
             return response.output_text
         except Exception as e:
             import traceback
@@ -78,23 +86,53 @@ class OpenAIService:
             response = self.sync_client.responses.create(
                 model=self.model, input=_user_input(prompt, image_bytes), store=False,
             )
+            usage.record(usage.from_openai(self.model, getattr(response, "usage", None)))
             return response.output_text
         except Exception as e:
             import traceback
             traceback.print_exc()
             return _error_text(e)
 
-    async def analyze_stream(self, image_bytes: bytes, prompt: str):
+    async def _create_fast_stream(self, image_bytes: bytes, prompt: str):
+        """A stream with the lowest reasoning effort this model accepts.
+        Models differ in what they take ("none" on some, "minimal" or "low"
+        on others, no reasoning setting at all on non-reasoning models), so
+        each is tried in turn and the one that works is remembered."""
+        known = _FAST_EFFORT.get(self.model, "")
+        ladder = [known] if known != "" else [*_EFFORTS, None]
+        for effort in ladder:
+            kwargs = {"reasoning": {"effort": effort}} if effort else {}
+            try:
+                stream = await self.async_client.responses.create(
+                    model=self.model, input=_user_input(prompt, image_bytes), store=False, stream=True, **kwargs,
+                )
+            except BadRequestError:
+                if effort is None:
+                    raise
+                continue
+            _FAST_EFFORT[self.model] = effort
+            return stream
+        raise RuntimeError("no reasoning setting accepted")  # unreachable: None is last
+
+    async def analyze_stream(self, image_bytes: bytes, prompt: str, fast: bool = False):
+        """`fast` asks for the lowest reasoning effort the model allows (see
+        settings.explain_fast)."""
         if not self.async_client:
             yield _NO_KEY
             return
         try:
-            stream = await self.async_client.responses.create(
-                model=self.model, input=_user_input(prompt, image_bytes), store=False, stream=True,
-            )
+            if fast:
+                stream = await self._create_fast_stream(image_bytes, prompt)
+            else:
+                stream = await self.async_client.responses.create(
+                    model=self.model, input=_user_input(prompt, image_bytes), store=False, stream=True,
+                )
             async for event in stream:
                 if event.type == "response.output_text.delta" and event.delta:
                     yield event.delta
+                elif event.type == "response.completed":
+                    # The final event carries the whole response, usage included.
+                    usage.record(usage.from_openai(self.model, getattr(event.response, "usage", None)))
         except Exception as e:
             import traceback
             traceback.print_exc()

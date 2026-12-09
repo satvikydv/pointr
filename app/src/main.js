@@ -1,4 +1,7 @@
-import { parseVoiceCommand, voiceToQuery } from './voice-command.js';
+import { parseVoiceCommand, voiceToQuery, looksLikeDraftEdit } from './voice-command.js';
+import { createExplainSession } from './explain-session.js';
+import { createStoryboardStage, shapeGeometry, focusRect, rectsOverlap } from './storyboard-stage.js';
+import { createWhiteboard, usesBoard } from './whiteboard.js';
 
 const { listen } = window.__TAURI__.event;
 const { invoke } = window.__TAURI__.core;
@@ -57,18 +60,62 @@ function showError(message, onDismissed) {
 /// of that is gone. Esc (global shortcut) or the 6 s timeout closes it; the
 /// close button is hidden since a click-through window can't receive the
 /// click anyway.
-async function showOverlayError(message) {
+/// Account and credit errors in words: the Rust side turns the backend's
+/// 402/401/403 into OUT_OF_CREDITS:<reset time>, SIGN_IN_REQUIRED and
+/// OWN_KEY_REQUIRED (commands/account.rs); requests sent from here carry
+/// the backend's JSON instead. Anything else passes through unchanged.
+function outOfCredits(text) {
+    const m = text.match(/OUT_OF_CREDITS:(\S*)/) || text.match(/"out_of_credits".*?"resets_at":\s*"([^"]+)"/);
+    return m ? { resetsAt: m[1] || null } : null;
+}
+
+function needsSignIn(text) {
+    return /SIGN_IN_REQUIRED|"sign_in_required"|"invalid_token"/.test(text);
+}
+
+function friendlyError(message) {
+    const text = String(message || '');
+    const credits = outOfCredits(text);
+    if (credits) {
+        return `You've used today's free credits. They come back${resetPhrase(credits.resetsAt)}. To keep going now, add your own API key in Settings.`;
+    }
+    if (needsSignIn(text)) {
+        return 'Sign in to Pointr in Settings, or add your own API key there, to keep going.';
+    }
+    if (/OWN_KEY_REQUIRED|"own_key_required"/.test(text)) {
+        return 'Agent tasks need your own API key for now. Add one in Settings.';
+    }
+    if (/RATE_LIMITED|"rate_limited"/.test(text)) {
+        return "That's a lot of requests in one minute. Wait a moment and try again.";
+    }
+    return text;
+}
+
+/// Headers for requests sent straight from here, with the Pointr account's
+/// token when signed in (commands/account.rs account_bearer).
+async function authedHeaders() {
+    const bearer = await invoke('account_bearer').catch(() => null);
+    return bearer ? { ...API_HEADERS, Authorization: bearer } : API_HEADERS;
+}
+
+async function showOverlayError(message, onDismissed = () => dismissOverlay()) {
     const appWindow = Window.getCurrent();
     loadingIndicator.classList.add('hidden');
     voicePill.classList.add('hidden');
     img.style.display = 'none';
+    // Account errors get a box with the way out instead of a toast that
+    // can't be clicked.
+    const text = String(message || '');
+    const credits = outOfCredits(text);
+    if (credits) return showOutOfCredits(credits.resetsAt);
+    if (needsSignIn(text)) return showSetupChoice();
     errorClose.classList.add('hidden');
     await appWindow.setIgnoreCursorEvents(true);
     await appWindow.show();
     await enableEscapeDismiss();
-    showError(message, () => {
+    showError(friendlyError(message), () => {
         errorClose.classList.remove('hidden');
-        dismissOverlay();
+        onDismissed();
     });
 }
 
@@ -193,6 +240,7 @@ listen('show-overlay', async (event) => {
     if (closeTimer) clearTimeout(closeTimer);
     mode = 'region';
     activeRequestId++;
+    stopExplainSession();
 
     const appWindow = Window.getCurrent();
     await appWindow.setIgnoreCursorEvents(false);
@@ -250,6 +298,10 @@ listen('show-overlay-direct', async () => {
     if (closeTimer) clearTimeout(closeTimer);
     mode = 'direct';
     activeRequestId++; // invalidate anything still in flight from before
+    // A question asked while an explanation is playing pauses it instead of
+    // ending it (see beginExplainInterrupt).
+    const interrupting = liveExplainSession();
+    if (interrupting) beginExplainInterrupt(); else stopExplainSession();
 
     img.style.display = 'none';
     selectionBox.style.display = 'none';
@@ -260,7 +312,7 @@ listen('show-overlay-direct', async () => {
     const oldTooltip = document.getElementById('answer-tooltip');
     if (oldTooltip) oldTooltip.remove();
     const oldMarker = document.getElementById('pointer-marker');
-    if (oldMarker) oldMarker.remove();
+    if (oldMarker && !interrupting) oldMarker.remove(); // the paused step's annotation stays
 
     const appWindow = Window.getCurrent();
 
@@ -276,8 +328,13 @@ listen('show-overlay-direct', async () => {
     // their answer. Returns immediately on every later run.
     await askTelemetryConsentIfNeeded();
 
+    // Nothing can run without an API key or a Pointr account: offer both
+    // instead of a query box whose first answer would be an error.
+    if (!(await askSetupChoiceIfNeeded())) return;
+
     directQueryInput.value = '';
     directQueryBox.classList.remove('hidden');
+    updateCreditsMeter();
     btnHistory.classList.remove('hidden');
     directQueryInput.focus();
 });
@@ -300,8 +357,8 @@ const voiceMode = document.getElementById('voice-mode');
 function showVoiceMode(text) {
     const { mode } = parseVoiceCommand(text);
     voiceMode.classList.toggle('hidden', !mode);
-    voiceMode.classList.toggle('explain', mode === 'explain');
-    if (mode) voiceMode.textContent = mode === 'agent' ? 'Agent' : 'Explain';
+    voiceMode.classList.toggle('explain', mode === 'explain' || mode === 'whiteboard');
+    if (mode) voiceMode.textContent = { agent: 'Agent', explain: 'Explain', whiteboard: 'Whiteboard' }[mode];
 }
 
 /// Coarse buckets only; the transcript itself is never sent.
@@ -314,13 +371,18 @@ function voiceBucket(ms) {
 }
 
 async function showVoiceError(message) {
-    await showOverlayError(message);
+    // A failed attempt to ask something mid-walkthrough leaves it paused and
+    // offers the resume, instead of ending it.
+    const session = liveExplainSession();
+    await showOverlayError(message, session ? () => offerExplainResume(session) : undefined);
 }
 
 listen('voice-listening', async () => {
     if (closeTimer) clearTimeout(closeTimer);
     mode = 'direct';
     activeRequestId++; // aborts anything in flight, same as the typed hotkey
+    const interrupting = liveExplainSession();
+    if (interrupting) beginExplainInterrupt(); else stopExplainSession();
 
     img.style.display = 'none';
     selectionBox.style.display = 'none';
@@ -337,7 +399,7 @@ listen('voice-listening', async () => {
     const oldTooltip = document.getElementById('answer-tooltip');
     if (oldTooltip) oldTooltip.remove();
     const oldMarker = document.getElementById('pointer-marker');
-    if (oldMarker) oldMarker.remove();
+    if (oldMarker && !interrupting) oldMarker.remove(); // the paused step's annotation stays
 
     voiceText.textContent = 'Listening…';
     voiceMode.classList.add('hidden');
@@ -384,6 +446,11 @@ listen('voice-final', (event) => {
 
 listen('voice-cancelled', () => {
     voicePill.classList.add('hidden');
+    const session = liveExplainSession();
+    if (session) {
+        offerExplainResume(session);
+        return;
+    }
     dismissOverlay();
 });
 
@@ -405,49 +472,103 @@ directQueryInput.addEventListener('keydown', (e) => {
 });
 
 async function runDirectAnalysis(queryText, source = 'typed') {
+    const agentMatch = queryText.trim().match(/^agent:\s*(.*)$/i);
+    // "whiteboard: <topic>" is an explanation drawn on the whiteboard whatever
+    // is on screen; the backend reads the prefix off the topic.
+    const explainMatch = queryText.trim().match(/^(explain|whiteboard):\s*(.*)$/i);
+
+    // A plain question asked while an explanation is playing is a follow-up to
+    // it: no keyword needed, answered on its own, then the walkthrough can be
+    // resumed. "agent:" / "explain:" start something new and end the old one.
+    const followUp = !agentMatch && !explainMatch ? liveExplainSession() : null;
+
+    // "make it shorter" right after Pointr typed a draft in this app: a request
+    // to revise that draft, not a question about the screen. It runs as an
+    // agent task that gets the draft verbatim and replaces it in place.
+    const draft = !agentMatch && !explainMatch && !followUp && looksLikeDraftEdit(queryText)
+        ? await freshDraft()
+        : null;
+    const runsAsAgent = !!agentMatch || !!draft;
+
     const requestId = ++activeRequestId;
+    if (followUp) {
+        followUp.pause();
+        pauseExplainDrawing(followUp);
+    } else {
+        stopExplainSession();
+    }
     const appWindow = Window.getCurrent();
 
-    const agentMatch = queryText.trim().match(/^agent:\s*(.*)$/i);
-    const explainMatch = queryText.trim().match(/^explain:\s*(.*)$/i);
-
-    loadingLabel.textContent = agentMatch ? 'Queueing…' : (explainMatch ? 'Preparing…' : 'Thinking…');
+    loadingLabel.textContent = runsAsAgent ? 'Queueing…' : (explainMatch ? 'Preparing…' : 'Thinking…');
     loadingIndicator.classList.remove('hidden');
     await appWindow.setIgnoreCursorEvents(true);
     await enableEscapeDismiss();
 
+    // The resume prompt is up while the answer is still coming, not only after it.
+    if (followUp) offerExplainResume(followUp);
+
     try {
         if (explainMatch) {
-            const topic = explainMatch[1] || queryText;
+            // "explain" said or typed on its own carries no topic: walk through
+            // whatever is on screen instead of explaining the word "explain:".
+            const topic = explainMatch[2].trim() || 'what is on my screen right now';
+            const onBoard = explainMatch[1].toLowerCase() === 'whiteboard';
             captureTelemetry('direct_query_sent', { mode: 'explain', source });
-            const storyboard = await invoke('process_explain', { topic });
+
+            // Steps arrive one by one as the model writes them (explain-step
+            // events), so playback starts on the first instead of after the
+            // whole walkthrough has been generated.
+            const session = createExplainSession({ topic, requestId });
+            session.streamId = String(requestId); // steps are matched to the request that asked for them
+            explainSession = session;
+            invoke('process_explain_stream', { topic: onBoard ? `whiteboard: ${topic}` : topic, requestId: String(requestId) })
+                .then(() => session.finish())
+                .catch((e) => session.finish(e));
+
+            await session.firstStep();
+            if (session.stopped) return; // dismissed or replaced while it was being prepared
+
+            // A question asked before the first step arrived has taken over
+            // the screen (and paused this); the walkthrough just waits behind it.
+            const interrupted = requestId !== activeRequestId;
+
+            if (session.steps.length === 0) {
+                if (explainSession === session) explainSession = null;
+                if (interrupted) return;
+                trackQueryOutcome('explain', 'exception', source);
+                loadingIndicator.classList.add('hidden');
+                await showOverlayError(`${session.streamError || 'The explanation came back empty.'}`);
+                return;
+            }
             trackQueryOutcome('explain', 'ok', source);
-            console.log('[explain] storyboard steps:', JSON.stringify(storyboard.steps, null, 2));
 
-            if (requestId !== activeRequestId) return; // superseded by a later press
+            if (!interrupted) {
+                loadingIndicator.classList.add('hidden');
+                await appWindow.show();
+                await appWindow.setAlwaysOnTop(true);
+                await appWindow.setFocus();
+            }
 
-            loadingIndicator.classList.add('hidden');
-            await appWindow.show();
-            await appWindow.setAlwaysOnTop(true);
-            await appWindow.setFocus();
-
-            await playStoryboard(storyboard.steps, requestId);
+            await playExplainSession(session);
             return;
         }
 
-        const agentTaskDescription = agentMatch ? (agentMatch[1] || "Analyze this for agent actions") : null;
+        const agentTaskDescription = agentMatch
+            ? (agentMatch[1] || "Analyze this for agent actions")
+            : (draft ? queryText : null);
         // Fired here, when a question is actually sent — not on the hotkey
         // press, which only opens the overlay (it used to fire from Rust at
         // capture time, so it counted overlay opens, including cancelled
         // ones). agent: tasks report through their own agent_task_* events.
-        if (!agentMatch) captureTelemetry('direct_query_sent', { mode: 'direct', source });
-        const response = agentMatch
-            ? await runAgentTask(agentTaskDescription, source)
+        if (!runsAsAgent) captureTelemetry('direct_query_sent', { mode: 'direct', source });
+        const response = runsAsAgent
+            ? await runAgentTask(agentTaskDescription, source, draft ? draft.text : '')
             : await invoke('process_direct', {
                 query: queryText || null,
-                requestId: String(requestId)
+                requestId: String(requestId),
+                extraContext: followUp ? explainContextText(followUp) : null,
             });
-        if (!agentMatch) trackQueryOutcome('direct', response.answer_text, source);
+        if (!runsAsAgent) trackQueryOutcome('direct', response.answer_text, source);
 
         if (requestId !== activeRequestId) return; // superseded by a later press
 
@@ -467,199 +588,318 @@ async function runDirectAnalysis(queryText, source = 'typed') {
             return;
         }
 
-        await confirmProposedActionIfAny(response.proposed_action);
+        await confirmProposedActionIfAny(response.proposed_action, draft);
         if (requestId !== activeRequestId) return; // could've been superseded during the confirm wait
 
         const rect = { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight };
-        renderResponse(response, rect);
+        renderResponse(response, rect, followUp);
     } catch (error) {
         if (requestId !== activeRequestId) return;
-        if (!agentMatch) trackQueryOutcome(explainMatch ? 'explain' : 'direct', 'exception', source);
+        if (!runsAsAgent) trackQueryOutcome(explainMatch ? 'explain' : 'direct', 'exception', source);
 
         console.error("Error in direct analysis:", error);
-        await showOverlayError(`${error}`);
+        await showOverlayError(`${error}`, followUp ? () => offerExplainResume(followUp) : undefined);
     }
 }
 
-// "explain: <topic>" storyboard playback — sequentially shows each step's
-// narration + optional annotation in a dedicated bottom caption bar (not the
-// normal answer bubble), waiting for that step's narration to actually
-// finish speaking (real tts-ended event, or the fallback estimate — see
-// startSpeakingIndicator) before advancing, rather than a fixed delay per
-// step. `requestId` guards against a dismiss/new-request superseding this
-// mid-playback (checked between every step, not just at the start).
-async function playStoryboard(steps, requestId) {
+// "explain: <topic>" walkthrough. The steps stream in while it plays: each is
+// shown in a dedicated bottom caption bar (not the normal answer bubble) with
+// its annotation, and the next one starts once this step's narration has
+// actually finished speaking (real tts-ended event, or the fallback estimate,
+// see startSpeakingIndicator) rather than after a fixed delay. If playback
+// catches up with the model it simply waits for the next step to arrive.
+// `requestId` guards against a dismiss/new request superseding the walkthrough
+// (checked between every step, not just at the start).
+let explainSession = null;
+
+/// Ends the walkthrough in progress, if any (dismiss, or a request that
+/// replaces it).
+function stopExplainSession() {
+    if (!explainSession) return;
+    explainSession.stop();
+    explainSession = null;
+}
+
+/// The walkthrough in progress, if it hasn't ended.
+function liveExplainSession() {
+    return explainSession && !explainSession.stopped && !explainSession.ended ? explainSession : null;
+}
+
+let explainHintTimer = null;
+
+/// The small pill at the top of the overlay. null hides it.
+function setExplainHint(text, autoHideMs = 0) {
+    const hint = document.getElementById('storyboard-hint');
+    clearTimeout(explainHintTimer);
+    if (!text) {
+        hint.classList.add('hidden');
+        return;
+    }
+    hint.firstElementChild.textContent = text;
+    hint.classList.remove('hidden');
+    if (autoHideMs) explainHintTimer = setTimeout(() => hint.classList.add('hidden'), autoHideMs);
+}
+
+// Asking something while an explanation plays (hold the voice hotkey, or the
+// typed one): the walkthrough pauses where it is, the question is answered on
+// its own like any other, and then Space or Enter picks the explanation back
+// up from the step that was interrupted. Esc ends everything.
+let explainResumeSession = null;
+
+function beginExplainInterrupt() {
+    cancelExplainResumeKey();
+    explainSession.pause(); // stops the narration, keeps the step
+    pauseExplainDrawing(explainSession);
+    stopSpeakingIndicator();
+    invoke('stop_speech').catch(() => {}); // an earlier answer may still be speaking too
+    setExplainHint('Paused');
+}
+
+function cancelExplainResumeKey() {
+    if (!explainResumeSession) return;
+    explainResumeSession = null;
+    invoke('disable_resume_keys').catch(() => {});
+}
+
+/// Shows the resume prompt and arms Space / Enter. Called as soon as a
+/// follow-up is sent, so it is on screen while the answer is still being
+/// generated and streamed; pressing the key then drops the answer and carries
+/// on. The keys are temporary global shortcuts (Rust enable_resume_keys), not
+/// window focus: switching the transparent overlay to interactive and
+/// focusing it while it was showing turned the whole overlay white.
+async function offerExplainResume(session) {
+    if (explainSession !== session || session.stopped) {
+        // The walkthrough ended while this was being answered: nothing to
+        // resume, so the answer closes like any other.
+        if (closeTimer) clearTimeout(closeTimer);
+        closeTimer = setTimeout(() => dismissOverlay(), 5000);
+        return;
+    }
+    setExplainHint('Space or Enter to resume the explanation. Esc to stop');
+    if (explainResumeSession === session) return; // already armed
+    explainResumeSession = session;
+    try {
+        await invoke('enable_resume_keys');
+    } catch (e) {
+        // Another app owns Space or Enter globally. The DOM listener below
+        // still works if the overlay happens to have focus.
+        console.warn('enable_resume_keys failed:', e);
+    }
+}
+
+listen('explain-resume-key', () => {
+    if (explainResumeSession) resumeExplain(explainResumeSession);
+});
+
+document.addEventListener('keydown', (e) => {
+    // The Enter that sends a follow-up arms the resume offer; that same
+    // keypress must not then bubble up here and resume straight away.
+    if (e.target === directQueryInput) return;
+    if (explainResumeSession && (e.key === ' ' || e.key === 'Enter')) {
+        e.preventDefault();
+        resumeExplain(explainResumeSession);
+    }
+});
+
+async function resumeExplain(session) {
+    cancelExplainResumeKey();
+    if (explainSession !== session || session.stopped) return;
+
+    // The walkthrough owns the screen again: a follow-up answer still being
+    // generated is dropped (new request id), and so is whatever it showed.
+    session.requestId = ++activeRequestId;
+    const tooltip = document.getElementById('answer-tooltip');
+    if (tooltip) tooltip.remove();
+    const marker = document.getElementById('pointer-marker');
+    if (marker) marker.remove();
+    loadingIndicator.classList.add('hidden');
+    stopSpeakingIndicator();
+    invoke('stop_speech').catch(() => {});
+
+    setExplainHint('Esc to stop', 2500);
+    session.resume();
+}
+
+/// What the model needs to know to answer a question asked mid-walkthrough.
+function explainContextText(session) {
+    const shown = session.steps.slice(0, session.index + 1);
+    const current = session.steps[session.index];
+    const lines = shown.map((step, i) => `${i + 1}. ${step.narration}`).join('\n');
+    return [
+        `The user is partway through a spoken, step-by-step walkthrough you gave them about "${session.topic}", over this same screen. The screenshot may show the walkthrough's own caption bar and annotations: those are Pointr's interface. If it shows a dark whiteboard with a hand-drawn diagram, that is the diagram you drew for this walkthrough, and the question may be about it.`,
+        `Steps so far:\n${lines}`,
+        current
+            ? `They interrupted during step ${session.index + 1} ("${current.narration}") to ask the question below. Answer it directly and briefly in light of the walkthrough; do not repeat the walkthrough.`
+            : '',
+    ].filter(Boolean).join('\n').slice(0, 3800);
+}
+
+listen('explain-step', (event) => {
+    const { request_id, step } = event.payload;
+    const session = explainSession;
+    if (!session || session.streamId !== request_id) return;
+    session.push(step);
+});
+
+async function playExplainSession(session) {
     const bar = document.getElementById('storyboard-bar');
     const progress = document.getElementById('storyboard-progress');
     const caption = document.getElementById('storyboard-caption');
-    const hint = document.getElementById('storyboard-hint');
 
+    // One dot per step, added as steps arrive (the total isn't known until the
+    // model finishes).
     progress.innerHTML = '';
-    const dotEls = steps.map(() => {
-        const dot = document.createElement('div');
-        dot.className = 'storyboard-progress-dot';
-        progress.appendChild(dot);
-        return dot;
+    const dotEls = [];
+    const showStep = (step, idx) => {
+        while (dotEls.length < session.steps.length) {
+            const dot = document.createElement('div');
+            dot.className = 'storyboard-progress-dot';
+            progress.appendChild(dot);
+            dotEls.push(dot);
+        }
+        dotEls.forEach((dot, i) => {
+            dot.classList.toggle('active', i === idx);
+            dot.classList.toggle('done', i < idx);
+        });
+        renderCaption(caption, step.narration);
+        if (usesBoard(session.steps, idx)) {
+            // Whiteboard: the board replaces any annotation on the screen,
+            // and the caption stays at the bottom, under the board.
+            bar.classList.remove('at-top');
+            storyboardStage.clear();
+            whiteboard.show(session.steps, idx, session.topic);
+        } else {
+            placeCaptionBar(bar, step);
+            storyboardStage.show(session.steps, idx);
+        }
+    };
+
+    bar.classList.remove('hidden', 'at-top');
+    setExplainHint('Esc to stop', 4200);
+
+    const outcome = await session.run({
+        onStep: showStep,
+        speak: (step) => speakStep(step.narration),
     });
-    const setActiveDot = (activeIdx) => {
-        dotEls.forEach((dot, idx) => dot.classList.toggle('active', idx === activeIdx));
-    };
 
-    const endStoryboardUi = () => {
-        clearTimeout(hintTimer);
-        hint.classList.add('hidden');
-        bar.classList.add('hidden');
-        clearStoryboardShapes();
-    };
-
-    bar.classList.remove('hidden');
-    hint.classList.remove('hidden');
-    let hintTimer = setTimeout(() => hint.classList.add('hidden'), 4200);
-
-    for (let i = 0; i < steps.length; i++) {
-        if (requestId !== activeRequestId) { endStoryboardUi(); return; }
-        const step = steps[i];
-
-        setActiveDot(i);
-        caption.textContent = step.narration;
-        renderStoryboardShape(step);
-
-        await speakStepAndWait(step.narration);
-    }
-
-    clearTimeout(hintTimer);
-    hint.classList.add('hidden');
-    if (requestId !== activeRequestId) { bar.classList.add('hidden'); clearStoryboardShapes(); return; }
-    clearStoryboardShapes();
+    setExplainHint(null);
     bar.classList.add('hidden');
-    if (closeTimer) clearTimeout(closeTimer);
-    closeTimer = setTimeout(() => dismissOverlay(), 5000);
+    if (explainSession === session) explainSession = null;
+    if (outcome === 'finished' && session.requestId === activeRequestId) {
+        // Every step's drawing stays up until the overlay closes.
+        if (whiteboard.active) whiteboard.finish(session.steps);
+        else storyboardStage.finish();
+        if (closeTimer) clearTimeout(closeTimer);
+        closeTimer = setTimeout(() => dismissOverlay(), 5000);
+    } else {
+        clearStoryboardShapes();
+    }
 }
+
+/// The caption bar sits at the bottom centre unless that would cover what the
+/// step is pointing at; then it moves to the top, if the top is clear.
+function placeCaptionBar(bar, step) {
+    const w = window.innerWidth, h = window.innerHeight;
+    const target = focusRect(shapeGeometry(step, w, h));
+    if (!target) return; // nothing to keep clear: stay where it is
+    const barW = bar.offsetWidth || 400, barH = bar.offsetHeight || 80;
+    const x = (w - barW) / 2;
+    const bottomZone = { x, y: h - 76 - barH, w: barW, h: barH };
+    const topZone = { x, y: 92, w: barW, h: barH };
+    const toTop = rectsOverlap(target, bottomZone) && !rectsOverlap(target, topZone);
+    if (toTop !== bar.classList.contains('at-top')) {
+        bar.classList.toggle('at-top', toTop);
+        // Replay the entrance so the move reads as intentional, not a jump.
+        bar.style.animation = 'none';
+        void bar.offsetHeight; // restart the CSS animation
+        bar.style.animation = '';
+    }
+}
+
+/// The step's narration, word by word: each word rises in a moment after the
+/// one before, so the caption reads in roughly as it is spoken. The stagger
+/// is capped so a long sentence is fully shown within about a second.
+function renderCaption(caption, text) {
+    caption.textContent = '';
+    const words = text.split(/\s+/).filter(Boolean);
+    const step = Math.min(45, 1100 / Math.max(1, words.length));
+    words.forEach((word, i) => {
+        const span = document.createElement('span');
+        span.className = 'storyboard-word';
+        span.style.animationDelay = `${Math.round(i * step)}ms`;
+        span.textContent = word;
+        caption.appendChild(span);
+        if (i < words.length - 1) caption.appendChild(document.createTextNode(' '));
+    });
+}
+
+// Every walkthrough shape, the spotlight, the numbered trail and the ghost
+// cursor live in #storyboard-svg and are drawn by storyboard-stage.js.
+const storyboardStage = createStoryboardStage(document.getElementById('storyboard-svg'));
+
+// Whiteboard mode draws on its own board instead (whiteboard.js).
+const whiteboard = createWhiteboard({
+    panel: document.getElementById('whiteboard'),
+    backdrop: document.getElementById('whiteboard-backdrop'),
+    svg: document.getElementById('whiteboard-svg'),
+    title: document.getElementById('whiteboard-title'),
+});
 
 function clearStoryboardShapes() {
     const oldMarker = document.getElementById('pointer-marker');
     if (oldMarker) oldMarker.remove();
-    const oldBox = document.getElementById('storyboard-box');
-    if (oldBox) oldBox.remove();
-    const oldLine = document.getElementById('storyboard-line');
-    if (oldLine) oldLine.remove();
-    const oldHead = document.getElementById('storyboard-line-head');
-    if (oldHead) oldHead.remove();
+    storyboardStage.clear();
+    whiteboard.clear();
 }
 
-// Renders whichever single shape a storyboard step carries. "point" reuses
-// the same red (#ff5470) marker the normal single-answer flow draws. "box"
-// and "line" are blue (#5B8CFF, the UI-chrome accent — point stays a distinct
-// "reference" red, box/line read as "here's the relevant area") SVG elements
-// in #storyboard-svg, each with a draw-on animation: box traces its own
-// perimeter via stroke-dashoffset, line extends from start to end the same
-// way with a computed arrowhead (perpendicular-offset triangle, not an SVG
-// <marker>) that only fades in once the line is mostly drawn.
-function renderStoryboardShape(step) {
-    clearStoryboardShapes();
-    if (!step.shape) return;
-
-    const x1 = clampUnit(step.x_norm) * window.innerWidth;
-    const y1 = clampUnit(step.y_norm) * window.innerHeight;
-
-    if (step.shape === 'point') {
-        const marker = document.createElement('div');
-        marker.id = 'pointer-marker';
-        marker.className = 'pointer-marker';
-        marker.style.left = x1 + 'px';
-        marker.style.top = y1 + 'px';
-        container.appendChild(marker);
-        return;
-    }
-
-    if (step.x2_norm == null || step.y2_norm == null) return;
-    const x2 = clampUnit(step.x2_norm) * window.innerWidth;
-    const y2 = clampUnit(step.y2_norm) * window.innerHeight;
-    const svg = document.getElementById('storyboard-svg');
-    const SVG_NS = 'http://www.w3.org/2000/svg';
-
-    if (step.shape === 'box') {
-        const bx = Math.min(x1, x2);
-        const by = Math.min(y1, y2);
-        const bw = Math.abs(x2 - x1);
-        const bh = Math.abs(y2 - y1);
-        const perimeter = 2 * (bw + bh);
-
-        const rect = document.createElementNS(SVG_NS, 'rect');
-        rect.id = 'storyboard-box';
-        rect.setAttribute('x', bx);
-        rect.setAttribute('y', by);
-        rect.setAttribute('width', bw);
-        rect.setAttribute('height', bh);
-        rect.setAttribute('rx', 5);
-        rect.setAttribute('fill', 'rgba(91,140,255,0.03)');
-        rect.setAttribute('stroke', '#5B8CFF');
-        rect.setAttribute('stroke-width', 2);
-        rect.setAttribute('stroke-dasharray', String(perimeter));
-        rect.setAttribute('stroke-dashoffset', String(perimeter));
-        svg.appendChild(rect);
-
-        rect.getBoundingClientRect(); // force layout before animating
-        rect.style.transition = 'stroke-dashoffset 0.5s ease, fill 0.5s ease';
-        requestAnimationFrame(() => {
-            rect.setAttribute('stroke-dashoffset', '0');
-            rect.setAttribute('fill', 'rgba(91,140,255,0.12)');
-        });
-    } else if (step.shape === 'line') {
-        const dx = x2 - x1;
-        const dy = y2 - y1;
-        const len = Math.hypot(dx, dy) || 1;
-        const ux = dx / len, uy = dy / len;
-        const px = -uy, py = ux; // perpendicular unit vector, for the arrowhead's width
-        const headLen = 11, headWidth = 4.5;
-        const backX = x2 - ux * headLen;
-        const backY = y2 - uy * headLen;
-
-        const path = document.createElementNS(SVG_NS, 'path');
-        path.id = 'storyboard-line';
-        path.setAttribute('d', `M ${x1} ${y1} L ${x2} ${y2}`);
-        path.setAttribute('stroke', '#5B8CFF');
-        path.setAttribute('stroke-width', 2.5);
-        path.setAttribute('fill', 'none');
-        path.setAttribute('stroke-linecap', 'round');
-        path.setAttribute('stroke-dasharray', String(len));
-        path.setAttribute('stroke-dashoffset', String(len));
-        svg.appendChild(path);
-
-        const head = document.createElementNS(SVG_NS, 'polygon');
-        head.id = 'storyboard-line-head';
-        const points = `${x2},${y2} ${(backX + px * headWidth).toFixed(1)},${(backY + py * headWidth).toFixed(1)} ${(backX - px * headWidth).toFixed(1)},${(backY - py * headWidth).toFixed(1)}`;
-        head.setAttribute('points', points);
-        head.setAttribute('fill', '#5B8CFF');
-        head.style.opacity = '0';
-        svg.appendChild(head);
-
-        path.getBoundingClientRect();
-        path.style.transition = 'stroke-dashoffset 0.4s ease';
-        head.style.transition = 'opacity 0.15s ease';
-        requestAnimationFrame(() => {
-            path.setAttribute('stroke-dashoffset', '0');
-            setTimeout(() => { head.style.opacity = '1'; }, 280); // appear once the line's nearly drawn, not before
-        });
-    }
+/// A question interrupted the walkthrough: the screen spotlight lifts so the
+/// answer is readable, and the board, if there is one, is completed in place
+/// (the question is likely about it).
+function pauseExplainDrawing(session) {
+    storyboardStage.pause();
+    whiteboard.pause(session.steps, session.index);
 }
 
-// Resolves once this step's narration has finished (or a fixed pause, if
-// narration is off/fails) — the thing playStoryboard awaits between steps.
-function speakStepAndWait(text) {
-    return new Promise((resolve) => {
-        invoke('get_speech_enabled')
-            .then(async (enabled) => {
-                if (!enabled) {
-                    setTimeout(resolve, 1800);
-                    return;
-                }
-                const header = document.querySelector('#storyboard-bar .answer-header');
-                await startSpeakingIndicator(text, resolve, header);
-                invoke('speak_text', { text, voiceId: null }).catch(() => resolve());
-            })
-            .catch(() => setTimeout(resolve, 1800));
-    });
+// Speaks one walkthrough step. `done` resolves 'ended' once the narration has
+// finished (or after a fixed pause if narration is off or fails), or
+// 'cancelled' if cancel() was called first (pause / dismiss).
+function speakStep(text) {
+    let settle;
+    const done = new Promise((resolve) => { settle = resolve; });
+    let cancelled = false;
+    let pauseTimer = null;
+
+    const cancel = () => {
+        if (cancelled) return;
+        cancelled = true;
+        clearTimeout(pauseTimer);
+        stopSpeakingIndicator();
+        invoke('stop_speech').catch(() => {});
+        settle('cancelled');
+    };
+    const endAfterPause = () => {
+        if (!cancelled) pauseTimer = setTimeout(() => settle('ended'), 1800);
+    };
+
+    invoke('get_speech_enabled')
+        .then(async (enabled) => {
+            if (cancelled) return;
+            if (!enabled) {
+                endAfterPause();
+                return;
+            }
+            const header = document.querySelector('#storyboard-bar .answer-header');
+            await startSpeakingIndicator(text, () => settle('ended'), header);
+            // Cancelled while the listener was being attached: undo what that just set up.
+            if (cancelled) {
+                stopSpeakingIndicator();
+                return;
+            }
+            invoke('speak_text', { text, voiceId: null }).catch(() => settle('ended'));
+        })
+        .catch(endAfterPause);
+
+    return { done, cancel };
 }
 
 function resetSelection() {
@@ -873,6 +1113,123 @@ function trackQueryOutcome(mode, outcome, source = 'typed') {
     }
 }
 
+/// Waits for one of a box's options: its key, or a click on a .setup-option
+/// with that data-choice. The box stays up until then; Escape is taken over
+/// from the global shortcut meanwhile, same as every other keypress gate.
+async function pickOption(box, keys) {
+    box.classList.remove('hidden');
+    await disableEscapeDismiss();
+    const choice = await new Promise((resolve) => {
+        const finish = (value) => {
+            document.removeEventListener('keydown', onKey);
+            box.removeEventListener('click', onClick);
+            resolve(value);
+        };
+        const onKey = (e) => {
+            const value = keys[e.key.toLowerCase()];
+            if (value) {
+                e.preventDefault();
+                finish(value);
+            }
+        };
+        const onClick = (e) => {
+            const option = e.target.closest('.setup-option');
+            if (option) finish(option.dataset.choice);
+        };
+        document.addEventListener('keydown', onKey);
+        box.addEventListener('click', onClick);
+    });
+    box.classList.add('hidden');
+    await enableEscapeDismiss();
+    return choice;
+}
+
+/// The two ways in: sign in with Google, or add an own key in Settings.
+/// Always ends with the overlay closed.
+async function showSetupChoice() {
+    const appWindow = Window.getCurrent();
+    await appWindow.setIgnoreCursorEvents(false);
+    await appWindow.show();
+    await appWindow.setFocus();
+    const choice = await pickOption(document.getElementById('setup-choice-box'),
+        { g: 'google', k: 'key', escape: 'later' });
+    try {
+        if (choice === 'google') await invoke('account_sign_in', { provider: 'google' });
+        else if (choice === 'key') await invoke('open_settings', { tab: 'model' });
+    } catch (e) {
+        console.error('[setup] Failed to start setup:', e);
+    }
+    await dismissOverlay();
+}
+
+/// Shown while no own API key is stored and nobody is signed in, on a
+/// backend that offers accounts (commands/account.rs account_setup_needed).
+/// Resolves true when the query box should open as usual, false when the
+/// choice was shown instead.
+async function askSetupChoiceIfNeeded() {
+    let needed = false;
+    try {
+        needed = await invoke('account_setup_needed');
+    } catch (e) {
+        console.error('[setup] Failed to check setup state:', e);
+    }
+    if (!needed) return true;
+    await showSetupChoice();
+    return false;
+}
+
+/// Out of today's credits: says when they come back and offers the own-key
+/// route, which works right away. Always ends with the overlay closed.
+async function showOutOfCredits(resetsAt) {
+    const appWindow = Window.getCurrent();
+    // With a key already saved (paying with credits by choice), K switches
+    // back to it; otherwise K opens Settings to add one.
+    const pay = await invoke('get_pay_with').catch(() => null);
+    const canSwitch = Boolean(pay && pay.has_key);
+    document.getElementById('credits-out-switch').classList.toggle('hidden', !canSwitch);
+    document.getElementById('credits-out-add').classList.toggle('hidden', canSwitch);
+    document.getElementById('credits-out-when').textContent = canSwitch
+        ? `They come back${resetPhrase(resetsAt)}. Your own API key can take over until then.`
+        : `They come back${resetPhrase(resetsAt)}. Add your own API key to keep going now.`;
+    await appWindow.setIgnoreCursorEvents(false);
+    await appWindow.show();
+    await appWindow.setFocus();
+    const choice = await pickOption(document.getElementById('credits-out-box'),
+        { k: canSwitch ? 'switch' : 'key', escape: 'close' });
+    try {
+        if (choice === 'switch') await invoke('set_pay_with', { payWith: 'key' });
+        else if (choice === 'key') await invoke('open_settings', { tab: 'model' });
+    } catch (e) {
+        console.error('[credits] Failed to act on choice:', e);
+    }
+    await dismissOverlay();
+}
+
+/// " at 05:30", or " tomorrow" when the time is unknown.
+function resetPhrase(iso) {
+    const at = iso ? new Date(iso) : null;
+    return at && !isNaN(at) ? ` at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ' tomorrow';
+}
+
+/// Today's credits after the query box's hint, when requests run on a
+/// Pointr account; hidden otherwise. Amber from 80% used, red at none left.
+/// Filled in after the box opens, so a slow backend never delays it.
+async function updateCreditsMeter() {
+    const meter = document.getElementById('credits-meter');
+    const credits = await invoke('account_meter').catch(() => null);
+    if (!credits) {
+        meter.classList.add('hidden');
+        return;
+    }
+    const { remaining, allowance, resets_at: resetsAt } = credits;
+    meter.textContent = remaining > 0
+        ? `${remaining} of ${allowance} credits left today`
+        : `Out of credits until${resetPhrase(resetsAt).replace(' at', '')}`;
+    meter.classList.toggle('out', remaining <= 0);
+    meter.classList.toggle('low', remaining > 0 && remaining <= allowance * 0.2);
+    meter.classList.remove('hidden');
+}
+
 /// One-time opt-in prompt, shown before the first query box ever appears.
 /// Enter enables, Escape skips; either answer is remembered so this never
 /// asks twice. Fails closed and silently: if the setting can't be read or
@@ -918,8 +1275,44 @@ async function askTelemetryConsentIfNeeded() {
 const AGENT_POLL_MAX_ATTEMPTS = 60;
 const AGENT_POLL_INTERVAL_MS = 1000;
 
-async function runAgentTask(taskDescription, source = 'typed') {
-    const sessionId = crypto.randomUUID();
+/// Ids that tie agent work to the same conversation as the questions asked
+/// before it (backend session_memory.py): thread_id follows the user across
+/// apps for a few minutes, session_id is the foreground app's. Falls back to a
+/// throwaway session, as agent tasks always used to have, if nothing has been
+/// captured yet.
+async function getConversationIds() {
+    try {
+        const ids = await invoke('get_conversation_ids');
+        if (ids && ids.session_id) return { sessionId: ids.session_id, threadId: ids.thread_id || '' };
+    } catch (e) {
+        console.error('Failed to read conversation ids:', e);
+    }
+    return { sessionId: crypto.randomUUID(), threadId: '' };
+}
+
+// The last text Pointr typed for the user (a drafted reply and the like), kept
+// so a following "make it shorter" can revise it. Memory-only, like everything
+// else here, and only trusted for DRAFT_REVISE_WINDOW_MS inside the same app.
+const DRAFT_REVISE_WINDOW_MS = 10 * 60 * 1000;
+const MIN_DRAFT_CHARS = 15;
+let lastDraft = null;
+
+async function rememberDraft(text) {
+    if (typeof text !== 'string' || text.length < MIN_DRAFT_CHARS) return;
+    const { sessionId } = await getConversationIds();
+    lastDraft = { text, sessionId, at: Date.now() };
+}
+
+/// The draft typed recently in the app the user is in now, or null.
+async function freshDraft() {
+    if (!lastDraft || Date.now() - lastDraft.at > DRAFT_REVISE_WINDOW_MS) return null;
+    const { sessionId } = await getConversationIds();
+    return sessionId === lastDraft.sessionId ? lastDraft : null;
+}
+
+// `previousDraft`: the text being revised (see freshDraft), sent verbatim.
+async function runAgentTask(taskDescription, source = 'typed', previousDraft = '') {
+    const { sessionId, threadId } = await getConversationIds();
 
     let clipboardText = "";
     try {
@@ -977,6 +1370,8 @@ async function runAgentTask(taskDescription, source = 'typed') {
         body: JSON.stringify({
             task_description: taskDescription,
             session_id: sessionId,
+            thread_id: threadId,
+            previous_draft: previousDraft,
             clipboard_text: clipboardText,
             ...fields,
             github_token: githubToken,
@@ -1070,7 +1465,10 @@ async function waitForEnterOrEscape() {
 // state is click-through and a clickable Confirm/Cancel button would have
 // the exact same "can never be clicked" problem already hit elsewhere.
 // No-op if there's no proposed action (the common case).
-async function confirmProposedActionIfAny(action) {
+// `revising`: the draft being revised (see freshDraft), when this action is
+// the revised text. It then replaces the old draft in place (select all, then
+// type) instead of being typed after it.
+async function confirmProposedActionIfAny(action, revising = null) {
     if (!action) return;
 
     // 'off': skip silently, answer_text still shows normally.
@@ -1098,9 +1496,13 @@ async function confirmProposedActionIfAny(action) {
 
     // 'allow' skips the prompt entirely; the running pill below still says
     // what's happening, and Esc still dismisses.
+    const replacing = !!revising && action.action_type === 'type_text';
+
     if (permission === 'ask') {
         if (action.action_type === 'type_text') {
-            document.getElementById('action-confirm-type-title').textContent = target ? `Type into ${target}` : 'Type into the focused field';
+            document.getElementById('action-confirm-type-title').textContent = replacing
+                ? (target ? `Replace your draft in ${target}` : 'Replace your draft in the focused field')
+                : (target ? `Type into ${target}` : 'Type into the focused field');
             typeSection.classList.remove('hidden');
             openSection.classList.add('hidden');
         } else {
@@ -1135,12 +1537,16 @@ async function confirmProposedActionIfAny(action) {
     }
 
     document.getElementById('action-running-text').textContent =
-        action.action_type === 'type_text' ? `Typing into ${target || 'the focused field'}…` : `Opening ${action.app_name}…`;
+        action.action_type === 'type_text'
+            ? (replacing ? `Rewriting your draft in ${target || 'the focused field'}…` : `Typing into ${target || 'the focused field'}…`)
+            : `Opening ${action.app_name}…`;
     runningPill.classList.remove('hidden');
 
     try {
         if (action.action_type === 'type_text') {
-            await invoke('execute_type_text', { text: action.text });
+            await invoke('execute_type_text', { text: action.text, replaceExisting: replacing });
+            // So the next "make it shorter" revises this one.
+            await rememberDraft(action.text);
         } else if (action.action_type === 'open_app') {
             await invoke('execute_open_app', { appName: action.app_name });
         }
@@ -1279,6 +1685,10 @@ async function runMultiStepLoop(taskDescription, plan, source = 'typed') {
     // 'off': skip silently, answer_text still shows normally.
     const permission = await getActionPermission();
     if (permission === 'off') return;
+
+    // The finished run is remembered under these, so the next question or task
+    // can refer back to what just happened.
+    const { sessionId, threadId } = await getConversationIds();
 
     const appWindow = Window.getCurrent();
     const box = document.getElementById('multistep-confirm-box');
@@ -1442,9 +1852,11 @@ async function runMultiStepLoop(taskDescription, plan, source = 'typed') {
         try {
             const res = await fetch(`${API_BASE_URL}/api/agent/step`, {
                 method: "POST",
-                headers: API_HEADERS,
+                headers: await authedHeaders(),
                 body: JSON.stringify({
                     task_description: taskDescription,
+                    session_id: sessionId,
+                    thread_id: threadId,
                     plan,
                     completed_steps: completedSteps,
                     screenshot_base64: screenshotBase64,
@@ -1453,6 +1865,11 @@ async function runMultiStepLoop(taskDescription, plan, source = 'typed') {
                     browser_snapshot: browserSnapshot,
                 })
             });
+            if (!res.ok) {
+                finalAnswer = friendlyError(await res.text());
+                stopReason = 'backend_error';
+                break;
+            }
             step = await res.json();
         } catch (e) {
             console.error('Step decision request failed:', e);
@@ -1481,9 +1898,11 @@ async function runMultiStepLoop(taskDescription, plan, source = 'typed') {
             try {
                 const res2 = await fetch(`${API_BASE_URL}/api/agent/step`, {
                     method: "POST",
-                    headers: API_HEADERS,
+                    headers: await authedHeaders(),
                     body: JSON.stringify({
                         task_description: taskDescription,
+                        session_id: sessionId,
+                        thread_id: threadId,
                         plan,
                         completed_steps: completedSteps,
                         screenshot_base64: screenshotBase64,
@@ -1785,11 +2204,13 @@ async function dismissOverlay() {
     // still pass the requestId check (no *newer* request has started) and
     // re-show the window with a stale answer.
     activeRequestId++;
+    stopExplainSession();
+    cancelExplainResumeKey();
 
     const tooltip = document.getElementById('answer-tooltip');
     if (tooltip) tooltip.remove();
     document.getElementById('storyboard-bar').classList.add('hidden');
-    document.getElementById('storyboard-hint').classList.add('hidden');
+    setExplainHint(null);
     clearStoryboardShapes();
     document.getElementById('action-confirm-box').classList.add('hidden');
     document.getElementById('action-running-pill').classList.add('hidden');
@@ -1815,7 +2236,7 @@ async function dismissOverlay() {
 // thousands of px off-screen (silent, no error, just nothing visible).
 const clampUnit = (n) => Math.max(0, Math.min(1, Number(n) || 0));
 
-function renderResponse(response, rect) {
+function renderResponse(response, rect, explainFollowUp = null) {
     // Remove any leftover marker from a previous cycle
     const oldMarker = document.getElementById('pointer-marker');
     if (oldMarker) oldMarker.remove();
@@ -1862,9 +2283,22 @@ function renderResponse(response, rect) {
     // narration end (or its own generous fallback ceiling, see
     // startSpeakingIndicator) decides when a spoken answer dismisses.
     if (closeTimer) clearTimeout(closeTimer);
-    const wordCount = response.answer_text ? response.answer_text.split(/\s+/).length : 0;
-    const displayMs = Math.max(15000, (wordCount / 2.5) * 1000 + 4000);
-    closeTimer = setTimeout(() => dismissOverlay(), displayMs);
+    // A follow-up asked mid-walkthrough never auto-dismisses: the walkthrough
+    // is paused, and once the answer has been shown (and spoken) the user is
+    // offered the resume instead.
+    const afterAnswer = () => {
+        if (explainFollowUp) {
+            offerExplainResume(explainFollowUp);
+            return;
+        }
+        if (closeTimer) clearTimeout(closeTimer);
+        closeTimer = setTimeout(() => dismissOverlay(), 5000);
+    };
+    if (!explainFollowUp) {
+        const wordCount = response.answer_text ? response.answer_text.split(/\s+/).length : 0;
+        const displayMs = Math.max(15000, (wordCount / 2.5) * 1000 + 4000);
+        closeTimer = setTimeout(() => dismissOverlay(), displayMs);
+    }
 
     if (response.answer_text) {
         invoke('get_speech_enabled')
@@ -1877,17 +2311,18 @@ function renderResponse(response, rect) {
                     // short moment to glance at the text, then dismiss.
                     if (closeTimer) clearTimeout(closeTimer);
                     const header = document.querySelector('#answer-tooltip .answer-header');
-                    await startSpeakingIndicator(response.answer_text, () => {
-                        if (closeTimer) clearTimeout(closeTimer);
-                        closeTimer = setTimeout(() => dismissOverlay(), 5000);
-                    }, header);
+                    await startSpeakingIndicator(response.answer_text, afterAnswer, header);
                     return invoke('speak_text', { text: response.answer_text, voiceId: null });
                 }
+                if (explainFollowUp) afterAnswer(); // speech is off: offer the resume right away
             })
             .catch((e) => {
                 console.error("TTS failed:", e);
                 stopSpeakingIndicator();
+                if (explainFollowUp) afterAnswer();
             });
+    } else if (explainFollowUp) {
+        afterAnswer();
     }
 
     // Hide the selection box and toolbar so the user can see the result clearly

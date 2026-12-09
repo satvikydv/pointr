@@ -4,8 +4,16 @@ pydantic
 pydantic-settings
 google-genai
 celery
+# kombu 5.7 (pulled in by celery) imports packaging without declaring it;
+# without this a fresh image's worker dies on startup.
+packaging
 redis
 structlog
 mcp
 pypdf
 openai
+# Accounts (billing phase 2): Postgres driver and session tokens. httpx2
+# is the HTTP client the openai SDK already uses; the OAuth calls use it too.
+asyncpg
+pyjwt
+httpx2

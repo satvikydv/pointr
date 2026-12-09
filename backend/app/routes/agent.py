@@ -1,15 +1,19 @@
 import base64
 import json
 import re
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, HTTPException
 from celery.result import AsyncResult
 from app.models.agent import (
     AgentTaskRequest, AgentTaskResponse, AgentTaskStatusResponse,
     AgentStepRequest, AgentStepResponse,
 )
 from app.worker.tasks import run_agent_task
+from app.services import usage
+from app.accounts.billing import admit, _own_key
+from app.config import settings
 from app.services.llm import get_llm
 from app.rate_limit import rate_limit
+from app.services.session_memory import arecord_exchange
 from app.routes.analyze import resolve_screenshot
 
 router = APIRouter()
@@ -155,6 +159,10 @@ def _build_step_prompt(
 
 @router.post("/task", response_model=AgentTaskResponse, dependencies=[Depends(rate_limit)])
 async def create_agent_task(request: AgentTaskRequest):
+    # Agent tasks (web search, GitHub, files) run in the worker and are a
+    # paid feature later; on Pointr's key they aren't offered yet.
+    if settings.accounts_enabled and not _own_key(request):
+        raise HTTPException(status_code=403, detail={"error": "own_key_required", "feature": "agent_task"})
     # Resolved here, in the API process that holds the stage, before the
     # screenshot is handed to the Celery worker (a separate process).
     resolve_screenshot(request)
@@ -164,6 +172,7 @@ async def create_agent_task(request: AgentTaskRequest):
         request.screenshot_base64, request.github_token,
         request.gemini_api_key, request.tavily_api_key,
         request.provider, request.model, request.openai_api_key,
+        thread_id=request.thread_id, previous_draft=request.previous_draft,
     )
     return AgentTaskResponse(task_id=task.id)
 
@@ -189,8 +198,10 @@ async def get_agent_task_status(task_id: str):
 # the automation runs (the client drives the loop, awaiting one step at a
 # time), unlike the normal agent task which is fine polled over ~1-2s.
 @router.post("/step", response_model=AgentStepResponse, dependencies=[Depends(rate_limit)])
-async def agent_step(request: AgentStepRequest):
-    gemini = get_llm(request.provider, request.model, request.gemini_api_key, request.openai_api_key)
+async def agent_step(request: AgentStepRequest, authorization: str | None = Header(default=None)):
+    adm = await admit(request, "agent_step", authorization, get_llm)
+    usage.begin("agent_step", byok=adm.byok, user_id=adm.user_id)
+    gemini = adm.llm
     prompt = _build_step_prompt(
         request.task_description, request.plan, request.completed_steps, stuck=request.stuck_on_repeat,
         browser_snapshot=request.browser_snapshot,
@@ -242,6 +253,14 @@ async def agent_step(request: AgentStepRequest):
     # string anyway.
     ref_raw = parsed.get("ref")
     ref = str(ref_raw) if isinstance(ref_raw, (str, int)) else None
+
+    # A finished on-screen task is remembered, so the next question or task
+    # can refer back to what just happened ("now close it").
+    if action_type == "done" and (request.session_id or request.thread_id):
+        outcome = parsed.get("answer_text") if isinstance(parsed.get("answer_text"), str) else ""
+        if request.completed_steps:
+            outcome = (outcome + " Steps taken: " + "; ".join(request.completed_steps)).strip()
+        await arecord_exchange(request.thread_id, request.session_id, "steps", request.task_description, outcome)
 
     return AgentStepResponse(
         action_type=action_type,

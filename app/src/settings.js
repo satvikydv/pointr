@@ -119,11 +119,11 @@ function wireKeySection(prefix, { saveCmd, statusCmd, clearCmd, onChange }) {
 const keySections = [
     wireKeySection('gemini', {
         saveCmd: 'save_gemini_key', statusCmd: 'get_gemini_key_status', clearCmd: 'clear_gemini_key',
-        onChange: () => loadModelList('gemini'),
+        onChange: () => { loadModelList('gemini'); renderPayWith(); },
     }),
     wireKeySection('openai', {
         saveCmd: 'save_openai_key', statusCmd: 'get_openai_key_status', clearCmd: 'clear_openai_key',
-        onChange: () => { loadModelList('openai'); loadVoiceStatus(); },
+        onChange: () => { loadModelList('openai'); loadVoiceStatus(); renderPayWith(); },
     }),
     wireKeySection('tavily', { saveCmd: 'save_tavily_key', statusCmd: 'get_tavily_key_status', clearCmd: 'clear_tavily_key' }),
 ];
@@ -675,4 +675,129 @@ async function init() {
     render();
 }
 
+// ---------------------------------------------------------------------------
+// Pointr account (hosted plans; commands/account.rs). Offered only when the
+// backend has accounts switched on, which its /health reports.
+
+const accountSection = document.getElementById('account-section');
+const accountUnavailable = document.getElementById('account-unavailable');
+const accountSignedIn = document.getElementById('account-signed-in');
+const accountSignedOut = document.getElementById('account-signed-out');
+const accountEmail = document.getElementById('account-email');
+const accountHint = document.getElementById('account-hint');
+const ACCOUNT_HINT_SIGNED_OUT = accountHint.textContent;
+
+function resetTime(iso) {
+    const at = new Date(iso);
+    return isNaN(at) ? 'midnight UTC' : at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+async function renderAccount(status) {
+    renderPayWith();
+    accountSignedIn.classList.toggle('hidden', !status.signed_in);
+    accountSignedOut.classList.toggle('hidden', status.signed_in);
+    if (!status.signed_in) {
+        accountHint.textContent = ACCOUNT_HINT_SIGNED_OUT;
+        return;
+    }
+    accountEmail.textContent = status.email || 'Signed in';
+    const plan = (status.plan || 'free').replace(/^./, (c) => c.toUpperCase());
+    accountHint.textContent = `${plan} plan.`;
+    try {
+        const me = await invoke('account_usage');
+        const c = me.credits;
+        accountHint.textContent = `${plan} plan: ${c.remaining} of ${c.allowance} credits left today, back to full at ${resetTime(c.resets_at)}. Requests that use your own key don't use credits.`;
+    } catch (e) {
+        console.warn('account_usage failed:', e);
+    }
+}
+
+async function initAccount() {
+    try {
+        const { base_url } = await invoke('get_api_config');
+        const health = await (await fetch(`${base_url}/health`)).json();
+        if (!health.accounts) return;
+    } catch (e) {
+        return; // backend unreachable: nothing to sign in to right now
+    }
+    accountSection.classList.remove('hidden');
+    accountUnavailable.classList.add('hidden');
+    renderAccount(await invoke('account_status'));
+}
+
+// Google only for now; the backend also supports GitHub (oauth.py).
+for (const provider of ['google']) {
+    document.getElementById(`btn-signin-${provider}`).addEventListener('click', async () => {
+        try {
+            await invoke('account_sign_in', { provider });
+            accountHint.textContent = 'Finish signing in in your browser, then come back here.';
+        } catch (e) {
+            accountHint.textContent = `${e}`;
+        }
+    });
+}
+
+document.getElementById('btn-account-signout').addEventListener('click', async () => {
+    await invoke('account_sign_out').catch((e) => console.error('Sign out failed:', e));
+});
+
+listen('settings-tab', (event) => showTab(event.payload));
+
+// Sign-in finishing (or failing) brings Settings up on the Account tab.
+listen('account-changed', (event) => {
+    showTab('account');
+    renderAccount(event.payload);
+});
+listen('account-error', (event) => {
+    showTab('account');
+    accountHint.textContent = String(event.payload || '').includes('DEVICE_LIMIT')
+        ? 'This computer already has the most free Pointr accounts it can use. Sign in with one of those, or add your own API key in the AI model tab.'
+        : "Sign-in didn't finish. Try again.";
+});
+
+// Credits change as Pointr is used: refresh whenever Settings is opened.
+window.addEventListener('focus', () => {
+    if (!accountSection.classList.contains('hidden')) {
+        invoke('account_status').then(renderAccount).catch(() => {});
+    }
+});
+
+// What questions and explanations are paid with, offered only when both an
+// own key and a signed-in account exist (commands/settings.rs pay_with).
+const paySection = document.getElementById('pay-section');
+const payButtons = document.querySelectorAll('#pay-picker button');
+const payHint = document.getElementById('pay-hint');
+const PAY_HINTS = {
+    key: "Questions and explanations run on your own API key. Your Pointr credits aren't used.",
+    credits: "Questions and explanations use your daily Pointr credits. Your key stays saved, and agent tasks still use it.",
+};
+
+async function renderPayWith() {
+    const pay = await invoke('get_pay_with').catch(() => null);
+    const show = Boolean(pay && pay.has_key && pay.signed_in);
+    paySection.classList.toggle('hidden', !show);
+    if (!show) return;
+    payButtons.forEach((b) => b.classList.toggle('active', b.dataset.pay === pay.pay_with));
+    payHint.textContent = PAY_HINTS[pay.pay_with];
+}
+
+payButtons.forEach((button) => button.addEventListener('click', async () => {
+    await invoke('set_pay_with', { payWith: button.dataset.pay }).catch((e) => console.error('set_pay_with failed:', e));
+    renderPayWith();
+}));
+
+// Vertical tabs: one pane at a time; the last one picked opens next time.
+const tabButtons = document.querySelectorAll('#tabs .tab');
+const tabPanes = document.querySelectorAll('.tab-pane');
+function showTab(name) {
+    if (![...tabButtons].some((b) => b.dataset.tab === name)) name = 'general';
+    tabButtons.forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    tabPanes.forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== name));
+    document.getElementById('content').scrollTop = 0;
+    localStorage.setItem('settings-tab', name);
+}
+tabButtons.forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
+showTab(localStorage.getItem('settings-tab') || 'general');
+
 init();
+initAccount();

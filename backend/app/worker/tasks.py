@@ -2,12 +2,28 @@ import base64
 import json
 import re
 from app.worker.celery_app import celery_app
+from app.services import usage
 from app.services.llm import api_key_for, get_llm
 from app.services.mcp_filesystem import run_agent_turn_with_filesystem_sync
 from app.services.github_mcp import run_agent_turn_with_github_sync
 from app.services.tavily_mcp import run_agent_turn_with_web_search_sync
-from app.services.session_memory import record_exchange
+from app.services.session_memory import format_history, get_history, record_exchange
 from app.config import settings
+
+
+def revise_draft_block(previous_draft: str) -> str:
+    """Prompt text for a task that revises the text Pointr typed earlier.
+    The answer is a type_text action carrying the COMPLETE revised text: the
+    client replaces the old draft with it, so a fragment would delete the rest."""
+    return (
+        "The task below revises the text you drafted and typed for the user earlier. Here is that draft, "
+        "exactly as it was typed:\n\"\"\"\n" + previous_draft + "\n\"\"\"\n"
+        "Apply the requested change to it and return the COMPLETE revised text (not just the changed "
+        "part) as a type_text proposed_action, since the new text replaces the old draft. Keep "
+        "everything the user did not ask to change, including names, facts and sign-off. "
+        "Do not use needs_multi_step, needs_filesystem, needs_github or needs_web_search for this. "
+        "answer_text is one short sentence saying what you changed.\n"
+    )
 
 
 def _extract_json(raw: str) -> dict:
@@ -53,6 +69,7 @@ def run_agent_task(
     screenshot_base64: str = "", github_token: str = "",
     gemini_api_key: str = "", tavily_api_key: str = "",
     provider: str = "gemini", model: str = "", openai_api_key: str = "",
+    thread_id: str = "", previous_draft: str = "",
 ):
     """Runs an agent turn: task description, whatever's on the user's
     clipboard, and — since M6 — the current screenshot, so tasks like "draft
@@ -74,6 +91,7 @@ def run_agent_task(
     # in the container logs, and the privacy page promises user content
     # isn't retained there. (It used to log the first 40 characters.)
     print(f"[agent_task] clipboard_text len={len(clipboard_text)} has_screenshot={bool(screenshot_base64)}")
+    usage.begin("agent_task")
     # BYOK: prefer the key sent with this request (the user's own, from
     # Settings) and fall back to the server's own .env key — keeps local dev
     # and a future centralized deployment working without this being set.
@@ -156,6 +174,15 @@ def run_agent_task(
         "a browser and searching.\n"
     )
 
+    # What was just asked, answered, explained or drafted in this conversation
+    # (shared with the API process through Redis), so "make that shorter" or
+    # "now put it in Notepad" resolves against it. Folded into every phase's
+    # prompt through the Task line.
+    history_text = format_history(get_history(thread_id, session_id))
+    history_block = f"{history_text}\n" if history_text else ""
+    if previous_draft:
+        history_block += revise_draft_block(previous_draft)
+
     prompt = (
         "You are an agent completing a small task for the user, using their clipboard and current screen "
         "as context and optionally producing a new clipboard value.\n"
@@ -166,7 +193,7 @@ def run_agent_task(
         f"{multi_step_block}"
         f"{ACTION_VOCAB_BLOCK}"
         f"{clipboard_block}"
-        f"Task: {task_description}\n\n"
+        f"{history_block}Task: {task_description}\n\n"
         "Format your answer EXACTLY as JSON, no markdown fences:\n"
         "{\n"
         '  "answer_text": "a short human-readable summary of what you did or found",\n'
@@ -248,7 +275,7 @@ def run_agent_task(
                 f"{screen_block}"
                 f"{ACTION_VOCAB_BLOCK}"
                 f"{clipboard_block}"
-                f"Task: {task_description}\n\n"
+                f"{history_block}Task: {task_description}\n\n"
                 "Format your FINAL answer EXACTLY as JSON, no markdown fences:\n"
                 "{\n"
                 '  "answer_text": "...",\n'
@@ -292,7 +319,7 @@ def run_agent_task(
                 f"{screen_block}"
                 f"{ACTION_VOCAB_BLOCK}"
                 f"{clipboard_block}"
-                f"Task: {task_description}\n\n"
+                f"{history_block}Task: {task_description}\n\n"
                 "Format your FINAL answer EXACTLY as JSON, no markdown fences:\n"
                 "{\n"
                 '  "answer_text": "...",\n'
@@ -335,7 +362,7 @@ def run_agent_task(
                 f"{screen_block}"
                 f"{ACTION_VOCAB_BLOCK}"
                 f"{clipboard_block}"
-                f"Task: {task_description}\n\n"
+                f"{history_block}Task: {task_description}\n\n"
                 "Format your FINAL answer EXACTLY as JSON, no markdown fences:\n"
                 "{\n"
                 '  "answer_text": "...",\n'
@@ -371,7 +398,20 @@ def run_agent_task(
     # /api/agent/step (one action per fresh screenshot), not this task.
     multi_step_plan = plan if (needs_multi_step and plan) else None
 
-    record_exchange(session_id, f"agent: {task_description}", answer_text)
+    # What gets remembered for the next turn: the result, plus anything the
+    # user could refer back to that is not in it (the drafted text, the
+    # action that was proposed, the plan).
+    remembered = answer_text or ""
+    drafted = clipboard_write if isinstance(clipboard_write, str) and clipboard_write else ""
+    if not drafted and proposed_action and proposed_action.get("action_type") == "type_text":
+        drafted = proposed_action.get("text") or ""
+    if drafted:
+        remembered += f"\nDrafted text: {drafted}"
+    if proposed_action:
+        remembered += f"\nProposed action: {proposed_action.get('description', '')}"
+    if multi_step_plan:
+        remembered += "\nPlan: " + "; ".join(multi_step_plan)
+    record_exchange(thread_id, session_id, "agent", task_description, remembered)
 
     return {
         "status": "success",

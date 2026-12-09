@@ -1,9 +1,15 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, Dict, Any, List
 
 class AgentTaskRequest(BaseModel):
     task_description: str
     session_id: str
+    # See AnalyzeRequest.thread_id.
+    thread_id: str = ""
+    # The text Pointr typed for the user earlier, when this task revises it
+    # ("make it shorter"). Sent verbatim by the client, which typed it, rather
+    # than trusting the clipped copy in conversation memory.
+    previous_draft: str = Field(default="", max_length=8000)
     clipboard_text: str = ""
     screenshot_base64: str = ""
     # Staged upload ref, same as AnalyzeRequest.screenshot_ref.
@@ -29,6 +35,10 @@ class AgentTaskStatusResponse(BaseModel):
 
 class AgentStepRequest(BaseModel):
     task_description: str
+    # Lets a finished on-screen task be remembered (see session_memory), so
+    # the next question or task can refer back to what just happened.
+    session_id: str = ""
+    thread_id: str = ""
     plan: List[str] = []
     completed_steps: List[str] = []
     screenshot_base64: str
